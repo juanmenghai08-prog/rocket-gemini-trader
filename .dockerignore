@@ -1,0 +1,10 @@
+.git
+.env
+__pycache__
+*.pyc
+data/*.json
+data/*.lock
+logs/*
+memo/*.md
+memo/daily/*.md
+docs

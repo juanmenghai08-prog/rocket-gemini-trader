@@ -1,0 +1,361 @@
+# ==============================================================================
+# Project Rocket-Meow v3.0 — 飞书双向记账 + 2分钟实时 ETF 盯盘 + 增量新闻 AI 决策助手
+# (纯信号监控与辅助决策版，不自动下单；所有交易由你在银河证券手动执行后通过飞书同步)
+# ==============================================================================
+
+system:
+  project_name: "Project Rocket-Meow"
+  timezone: "Asia/Shanghai"
+  # 定时与高频扫描策略（仅交易日运行）
+  schedule:
+    daily_settlement_time: "09:05"       # 09:05 自动解冻昨日买入的 T+1 持仓 + 刷新历史K线缓存
+    premarket_briefing_time: "09:10"     # 09:10 盘前总结【火箭喵喵·盘前隔夜情报早报】
+    monitor_interval_minutes: 2          # 盘中每 2 分钟扫描一次（09:30-11:30, 13:00-15:00）
+    digest_times:                        # 每日 2 次盘中固定报告（10:30 与 14:00，巡检自动避让不撞锁）
+      - "10:30"
+      - "14:00"
+    eod_review_time: "15:05"             # 15:05 盘后总结（AI 盘后复盘 + 明日关注 + 7 日胜率统计）
+  paths:
+    portfolio_file: "data/portfolio.json"
+    agent_journal_file: "logs/agent_journal.jsonl"
+    human_journal_file: "logs/human_journal.jsonl"
+    log_file: "logs/rocket_meow.log"
+    memo_dir: "memo"
+    model_memory_file: "memo/model_memory.md"
+    daily_memo_dir: "memo/daily"
+    memory_changelog_file: "memo/memory_changelog.md"
+    seen_news_file: "data/seen_news.json"
+    hist_cache_file: "data/hist_cache.json"
+    runtime_state_file: "data/runtime_state.json"
+    intraday_tape_file: "data/intraday_tape.json"
+    intraday_plan_file: "data/intraday_plan.json"
+    price_alerts_file: "data/price_alerts.json"
+    feishu_state_file: "data/feishu_state.json"
+    prompt_template_file: "config/prompt_template.md"
+    premarket_prompt_file: "config/premarket_prompt_template.md"
+    deliberation_prompt_file: "config/deliberation_prompt_template.md"
+    eod_prompt_file: "config/eod_prompt_template.md"
+    memory_evolve_prompt_file: "config/memory_evolve_prompt.md"
+    risk_checklist_file: "config/cn_risk_checklist.md"
+
+# ------------------------------------------------------------------------------
+# 资金、费率（免五）与硬风控参数（代码层强制校验，保护小资金本金）
+# ------------------------------------------------------------------------------
+risk_control:
+  initial_capital: 1000.00           # 初始本金（RMB）
+  min_lot_size: 100                  # 最小交易单位（100 份/手）
+  max_single_position_ratio: 0.50    # 单笔买入上限（占总资产 50%，约 500 RMB）
+  min_cash_buffer: 10.00             # 最低现金缓冲（RMB）
+  cross_border_max_premium_pct: 3.0  # 跨境 ETF 溢价率熔断阈值（%）
+  fail_closed_on_missing_premium: true  # 跨境 ETF 缺失实时 IOPV 溢价率时禁止建议买入
+  require_sl_tp_on_buy: true         # 买入建议必须附带合法止损位与止盈位
+  weekly_trade_target: 5             # 低频波段参考节奏：建议每周约 5 次买卖（不设死上限，特殊情况除外）
+  enforce_hard_trade_cap: false      # 不设硬次数锁死，改为每次买卖建议前必经大模型独立审慎复核
+  require_deliberation_on_action: true # 每次触发 BUY/ADD/SELL/REDUCE 前必做二次深度思考并把结论写进卡片
+  commission_rate: 0.0001            # ETF 万分之 1 佣金（无印花税）
+  min_commission: 0.10               # 免五券商（最低 0.10 RMB）
+  price_slippage_tick: 0.001         # 推荐委托价微让步长（买入+0.001 / 卖出-0.001 方便即时成交）
+
+# ------------------------------------------------------------------------------
+# 2 分钟高频盯盘异动触发阈值（纯本地计算，零 Token 消耗；适配低频波段，过滤小噪音）
+# ------------------------------------------------------------------------------
+monitor:
+  # 开盘前 15 分钟冷静观察窗（09:30~09:45 屏蔽观察池普通买点防假动作，仅保已持仓紧急风控）
+  opening_calm_window_end: "09:45"
+
+  # 移动止盈 / 保本回撤保护（专为拿 5~6 天波段设计：利润奔跑但不坐过山车）
+  trailing_stop_activate_pct: 6.0    # 持仓最高浮盈达到 +6.0% 后自动激活移动止盈/保本线
+  trailing_stop_pullback_pct: 3.0    # 激活后从最高点回撤 3.0%（且不低于成本+0.5%保本线）触发提醒
+
+  # 已持仓标的（高优先级盯盘：结合 ATR 波动率自适应，止损/移动止盈与急变立刻触发）
+  held_pct_alert: 3.0                # 当日涨跌幅上限阈值 ±3.0%（低波品种按 1.35x ATR 自动下调）
+  held_surge_2m_pct: 1.5             # 2 分钟短时急涨/急跌 ≥ 1.5% 触发
+  held_surge_10m_pct: 1.6            # 10 分钟趋势急拉/急跌 ≥ 1.6% 触发
+  held_pnl_profit_alert: 6.0         # 相对持仓成本浮盈 ≥ 6% 触发（未设止盈时兜底）
+  held_pnl_loss_alert: -3.5          # 相对持仓成本浮亏 ≤ -3.5% 触发（未设止损时兜底）
+  held_volume_ratio_alert: 2.0       # 持仓标的 U 型量比 ≥ 2.0 且涨跌 ≥ 1.5% 触发
+  market_crash_alert_pct: -1.8       # 沪深300或创业板指盘中大跌 ≤ -1.8% 时主动对已持仓做系统性风控扫描
+  held_cooldown_minutes: 30          # 持仓普通异动冷却时间（分钟）
+  trigger_sl_tp_cooldown_minutes: 10 # 持仓触及止盈/止损/移动止盈线的紧急告警冷却（分钟）
+
+  # 未持仓观察池标的（核心 is_primary 灵敏度更高；结合 ATR 自适应 + 4 类波段结构买点触发）
+  watch_pct_alert: 3.5               # 核心标的当日涨跌幅上限 ±3.5%（低波品种按 ATR 自适应放宽灵敏度）
+  watch_secondary_pct_alert: 4.5     # 卫星标的当日涨跌幅上限 ±4.5%
+  watch_surge_2m_pct: 1.6            # 观察池 2 分钟急涨/急跌 ≥ 1.6% 触发
+  watch_surge_10m_pct: 1.8           # 观察池 10 分钟趋势推升/急跌 ≥ 1.8% 触发
+  watch_alpha_alert_pct: 2.0         # 核心标的相对沪深300逆势超额走强 ≥ +2.0% 触发
+  watch_secondary_alpha_alert_pct: 2.6 # 卫星标的相对沪深300逆势超额 ≥ +2.6% 触发
+  watch_volume_ratio_alert: 2.0      # 观察池 U 型量比 ≥ 2.0 且涨跌 ≥ 1.8% 触发
+  watch_rsi_oversold: 30.0           # 核心标的 RSI(14) ≤ 30 超卖关注
+  watch_secondary_rsi_oversold: 26.0 # 卫星标的 RSI(14) ≤ 26 极端超卖才关注
+  watch_rsi_overbought: 78.0         # RSI(14) ≥ 78 超买警戒
+  watch_cooldown_minutes: 45         # 观察池同标的推送冷却（分钟）
+  max_candidates_per_push: 5         # 单次合并推送最多深度分析的 ETF 数量（防刷屏）
+  max_daily_alert_pushes: 3          # 每日非紧急盘中异动主动推送上限（持仓止损/移动保本/自定义到价提醒豁免）
+  silent_review_gate: true           # 静默过审制：盘中非紧急异动经 AI 审慎复核若全员无需动手，则静默记账不弹窗打扰
+  quiet_mode_after_unacked_days: 2   # 主人连续 >=2 个完整历史推送日未在飞书互动则发一条告知后进入防轰炸静音
+
+# ------------------------------------------------------------------------------
+# 28 只自选场内 ETF 池（已从 41 只自选中排除买不起/非 ETF 标的，严格区分 T+0 与 T+1）
+# T+0（7 只）：纯港股/美股/QDII 跨境 ETF，当日买入当日可卖
+# T+1（21 只）：A 股及沪深港含 A 股跨市场 ETF（含 517380 创新药、159321 黄金股），当日买入次日可卖
+# ------------------------------------------------------------------------------
+etf_pool:
+  # === T+0 跨境 / 港美股 ETF（7 只）===
+  - symbol: "159366"
+    exchange: "sz"
+    name: "港股医疗ETF永赢"
+    category: "港股医药"
+    is_primary: true
+    is_t0: true
+    is_cross_border: true
+    keywords: ["港股医疗", "港股医药", "创新药", "CXO", "医疗器械", "恒生医疗"]
+  - symbol: "513700"
+    exchange: "sh"
+    name: "港股通医药ETF"
+    category: "港股医药"
+    is_t0: true
+    is_cross_border: true
+    keywords: ["港股通医药", "港股医药", "创新药", "生物医药", "恒生医疗"]
+  - symbol: "513310"
+    exchange: "sh"
+    name: "中韩半导体ETF"
+    category: "芯片半导体"
+    is_t0: true
+    is_cross_border: true
+    keywords: ["中韩半导体", "三星", "海力士", "存储芯片", "半导体", "芯片"]
+  - symbol: "513350"
+    exchange: "sh"
+    name: "标普油气ETF富国"
+    category: "跨境能源"
+    is_t0: true
+    is_cross_border: true
+    keywords: ["原油", "油气", "欧佩克", "OPEC", "布伦特", "WTI", "油价"]
+  - symbol: "513050"
+    exchange: "sh"
+    name: "中概互联网ETF"
+    category: "跨境科技"
+    is_primary: true
+    is_t0: true
+    is_cross_border: true
+    keywords: ["中概股", "腾讯", "阿里", "美团", "拼多多", "互联网", "恒生科技"]
+  - symbol: "159015"
+    exchange: "sz"
+    name: "恒生港股通科技ETF"
+    category: "跨境科技"
+    is_t0: true
+    is_cross_border: true
+    keywords: ["恒生科技", "港股科技", "腾讯", "阿里", "小米", "中芯国际"]
+  - symbol: "513300"
+    exchange: "sh"
+    name: "纳斯达克ETF华夏"
+    category: "跨境美股"
+    is_primary: true
+    is_t0: true
+    is_cross_border: true
+    keywords: ["纳斯达克", "纳指", "美股", "英伟达", "美联储", "苹果", "微软"]
+
+  # === T+1 A 股 / 沪深港跨市场 ETF（21 只）===
+  - symbol: "589160"
+    exchange: "sh"
+    name: "科创芯片ETF广发"
+    category: "芯片半导体"
+    is_primary: true
+    is_t0: false
+    is_cross_border: false
+    keywords: ["科创芯片", "芯片", "半导体", "光刻机", "国产替代", "晶圆"]
+  - symbol: "159558"
+    exchange: "sz"
+    name: "半导体设备ETF"
+    category: "芯片半导体"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["半导体设备", "光刻机", "刻蚀", "北方华创", "中微公司", "芯片"]
+  - symbol: "159381"
+    exchange: "sz"
+    name: "创业板人工智能ETF"
+    category: "人工智能"
+    is_primary: true
+    is_t0: false
+    is_cross_border: false
+    keywords: ["人工智能", "AI", "算力", "大模型", "光模块", "CPO"]
+  - symbol: "515070"
+    exchange: "sh"
+    name: "人工智能ETF华夏"
+    category: "人工智能"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["人工智能", "AI", "算力", "大模型", "寒武纪", "中科曙光"]
+  - symbol: "159272"
+    exchange: "sz"
+    name: "机器人ETF富国"
+    category: "机器人"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["机器人", "人形机器人", "具身智能", "宇树", "特斯拉机器人", "减速器"]
+  - symbol: "159695"
+    exchange: "sz"
+    name: "通信ETF嘉实"
+    category: "通信算力"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["通信", "光模块", "CPO", "5G", "算力网络", "中际旭创"]
+  - symbol: "159178"
+    exchange: "sz"
+    name: "消费电子ETF"
+    category: "消费电子"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["消费电子", "苹果", "华为", "AI手机", "立讯精密", "果链"]
+  - symbol: "563530"
+    exchange: "sh"
+    name: "卫星ETF易方达"
+    category: "商业航天"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["卫星", "商业航天", "低轨卫星", "航天", "星网", "火箭"]
+  - symbol: "512980"
+    exchange: "sh"
+    name: "传媒ETF广发"
+    category: "传媒游戏"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["传媒", "游戏", "短剧", "影视", "AI应用", "版号"]
+  - symbol: "516090"
+    exchange: "sh"
+    name: "新能源ETF易方达"
+    category: "新能源"
+    is_primary: true
+    is_t0: false
+    is_cross_border: false
+    keywords: ["新能源", "锂电", "储能", "宁德时代", "光伏", "电动车"]
+  - symbol: "561160"
+    exchange: "sh"
+    name: "电池ETF富国"
+    category: "新能源"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["电池", "固态电池", "锂电", "宁德时代", "储能", "碳酸锂"]
+  - symbol: "159864"
+    exchange: "sz"
+    name: "光伏ETF国泰"
+    category: "新能源"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["光伏", "硅料", "组件", "隆基", "阳光电源", "逆变器"]
+  - symbol: "561380"
+    exchange: "sh"
+    name: "电网设备ETF国泰"
+    category: "电力电网"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["电网", "特高压", "电力设备", "智能电网", "国电南瑞", "变压器"]
+  - symbol: "517380"
+    exchange: "sh"
+    name: "创新药ETF天弘"
+    category: "医药创新药"
+    is_t0: false       # 恒生沪深港创新药50，含A股成分股，二级市场为 T+1
+    is_cross_border: false
+    keywords: ["创新药", "医保谈判", "FDA", "医药", "恒瑞", "药明"]
+  - symbol: "159321"
+    exchange: "sz"
+    name: "黄金股ETF华安"
+    category: "有色黄金"
+    is_primary: true
+    is_t0: false       # 沪深港黄金产业股票ETF（股票型非商品黄金），二级市场为 T+1
+    is_cross_border: false
+    keywords: ["黄金", "金价", "紫金矿业", "山东黄金", "贵金属", "避险"]
+  - symbol: "560490"
+    exchange: "sh"
+    name: "工业有色ETF"
+    category: "有色黄金"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["有色金属", "铜价", "铝", "稀土", "工业金属", "洛阳钼业"]
+  - symbol: "159887"
+    exchange: "sz"
+    name: "银行ETF富国"
+    category: "银行防御"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["银行", "降准", "降息", "LPR", "高股息", "红利"]
+  - symbol: "561300"
+    exchange: "sh"
+    name: "沪深300增强ETF"
+    category: "宽基指数"
+    is_primary: true
+    is_t0: false
+    is_cross_border: false
+    keywords: ["沪深300", "A股", "大盘", "蓝筹", "权重", "外资"]
+  - symbol: "159555"
+    exchange: "sz"
+    name: "中证2000增强ETF"
+    category: "宽基指数"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["中证2000", "小微盘", "微盘股", "小盘股", "流动性"]
+  - symbol: "159259"
+    exchange: "sz"
+    name: "成长ETF易方达"
+    category: "宽基指数"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["成长股", "创业板", "科技成长", "成长风格"]
+  - symbol: "588230"
+    exchange: "sh"
+    name: "科创200ETF华泰"
+    category: "宽基指数"
+    is_t0: false
+    is_cross_border: false
+    keywords: ["科创200", "科创板", "硬科技", "专精特新"]
+
+# ------------------------------------------------------------------------------
+# 大模型决策引擎配置（兼容 DeepSeek / 阿里百炼 / 硅基流动 / OpenAI 等任意 OpenAI 协议端点）
+# ------------------------------------------------------------------------------
+llm:
+  provider: "openai_compatible"
+  api_key: "${LLM_API_KEY}"          # 首次启动由配置向导自动写入同目录 .env
+  base_url: "${LLM_BASE_URL}"        # 示例: https://api.deepseek.com 或 https://dashscope.aliyuncs.com/compatible-mode/v1
+  model: "${LLM_MODEL}"              # 示例: deepseek-chat / deepseek-v3 / gpt-4o-mini
+  temperature: 0.2
+  max_tokens: 4096
+  timeout_seconds: 60
+  max_retries: 3
+  retry_backoff_seconds: 2.0
+
+# ------------------------------------------------------------------------------
+# 数据抓取与新闻配置
+# ------------------------------------------------------------------------------
+market_data:
+  history_lookback_days: 60          # 拉取近 60 自然日 K 线计算 MA5 / MA20 / RSI14 / 5日均量
+  news_limit_per_symbol: 4           # 每只推送 ETF 最多提取的新发生相关新闻条数
+  macro_news_limit: 5                # 大盘/宏观最新增量快讯条数
+  overnight_news_scan_limit: 200     # 盘前早报回溯扫描的隔夜全市场快讯总条数
+  overnight_macro_limit: 10          # 盘前早报提炼的隔夜外盘/宏观重点条数
+  news_title_max_chars: 72
+  seen_news_ttl_days: 7              # 新闻去重保留天数
+  max_retries: 3
+  retry_backoff_seconds: 1.5
+
+# ------------------------------------------------------------------------------
+# 双轨复盘记忆配置
+# ------------------------------------------------------------------------------
+journal:
+  recent_memory_limit: 8
+
+# ------------------------------------------------------------------------------
+# 飞书双向机器人配置（推荐配置 App ID / App Secret 开启 WebSocket 长连接双向互动）
+# ------------------------------------------------------------------------------
+feishu:
+  enabled: true
+  app_id: "${FEISHU_APP_ID}"
+  app_secret: "${FEISHU_APP_SECRET}"
+  # 可选：固定推送目标（填群聊 oc_xxx 或个人 ou_xxx）；留空时只需在飞书给机器人发一句“绑定”即自动记住
+  default_chat_id: "${FEISHU_CHAT_ID}"
+  default_receive_id_type: "chat_id" # "chat_id"（群聊或与机器人的单聊会话ID）或 "open_id"
+  enable_ws_listener: true           # 开启飞书官方 WebSocket 长连接，免公网IP实时接收你发来的下单汇报
+  # 可选兜底：如暂未建自建应用，也可填普通群 Webhook（仅支持单向推送，不支持发消息记账）
+  webhook_url: "${FEISHU_WEBHOOK_URL}"
+  webhook_secret: ""
+  max_retries: 3
+  retry_backoff_seconds: 2.0

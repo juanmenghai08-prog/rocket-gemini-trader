@@ -1,0 +1,14 @@
+services:
+  rocket-meow:
+    build: .
+    container_name: rocket-meow-trader
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./memo:/app/memo

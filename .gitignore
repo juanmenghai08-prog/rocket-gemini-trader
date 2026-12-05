@@ -1,0 +1,30 @@
+# 敏感凭证（切勿提交！）
+.env
+.env.*
+!.env.example
+
+# 本地运行时账本、缓存、状态与进程锁
+data/*.json
+data/*.json.*
+data/*.lock
+data/*.log
+data/*.log.*
+
+# 运行日志与双轨审计记录
+logs/*.log
+logs/*.log.*
+logs/*.jsonl
+
+# 个人演进备忘录与每日盘后归档
+memo/*.md
+memo/daily/*.md
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db

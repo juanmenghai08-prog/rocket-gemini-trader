@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" width="1120" height="470" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="112%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1120" height="470" rx="18" fill="url(#bgGrad)"/>
+  <text x="560" y="38" text-anchor="middle" fill="#f8fafc" font-size="18" font-weight="700">Project Rocket-Meow v3.1 · 飞书交互卡片实战效果一览</text>
+  <text x="560" y="59" text-anchor="middle" fill="#94a3b8" font-size="12">双大脑审慎复核（APPROVE / WAIT_LIMIT / REJECT） · 静默过审防刷屏 · 自动演进长期记忆</text>
+
+  <!-- CARD 1: Actionable Buy Order -->
+  <g transform="translate(26, 80)" filter="url(#cardShadow)">
+    <rect width="340" height="362" rx="12" fill="#ffffff"/>
+    <path d="M12,0 H328 A12,12 0 0 1 340,12 V48 H0 V12 A12,12 0 0 1 12,0 Z" fill="#16a34a"/>
+    <text x="16" y="30" fill="#ffffff" font-size="13.5" font-weight="700">行动指令! 买入 科创芯片ETF(589160) | 10:16</text>
+
+    <rect x="14" y="60" width="312" height="24" rx="5" fill="#f0fdf4"/>
+    <text x="22" y="76" fill="#15803d" font-size="11.5" font-weight="700">已通过二次审慎复核 · 券商 App 照抄清单</text>
+
+    <text x="16" y="106" fill="#0f172a" font-size="12.5" font-weight="700">买入 科创芯片ETF广发 (589160)  [T+1]</text>
+    <text x="16" y="126" fill="#334155" font-size="11.5">• 委托价: 1.015 元 (微让1跳) × 200 份</text>
+    <text x="16" y="144" fill="#334155" font-size="11.5">• 止损: 0.968 (-4.6%)  |  止盈: 1.095 (+7.9%)</text>
+
+    <rect x="14" y="156" width="312" height="58" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="22" y="173" fill="#0369a1" font-size="11" font-weight="700">二次审慎思考结论 (APPROVE):</text>
+    <text x="22" y="190" fill="#334155" font-size="10.8">回踩 MA20 缩量企稳后放量站上均价线，五档</text>
+    <text x="22" y="205" fill="#334155" font-size="10.8">委比 +28.4%，盈亏比 1.8:1，非追高可试探喵~</text>
+
+    <rect x="14" y="224" width="312" height="28" rx="5" fill="#eff6ff"/>
+    <text x="22" y="242" fill="#1d4ed8" font-size="11" font-weight="600">成交后发我: 买了 589160 200 1.015</text>
+
+    <line x1="14" y1="264" x2="326" y2="264" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="16" y="282" fill="#475569" font-size="11">• 大盘: 上证 +0.62% | 科创50 +1.48% | 3620家涨</text>
+    <text x="16" y="300" fill="#475569" font-size="11">• 外盘: 纳指期货 +0.85% | 恒生科技 +1.21%</text>
+    <text x="16" y="318" fill="#475569" font-size="11">• 账本: 总资产 10,000 元 | 本周实盘 1/5 笔</text>
+    <text x="16" y="344" fill="#64748b" font-size="10.5">自动继承 AI 止损止盈与开仓逻辑，2分钟全程守护</text>
+  </g>
+
+  <!-- CARD 2: Wait Limit Verdict -->
+  <g transform="translate(390, 80)" filter="url(#cardShadow)">
+    <rect width="340" height="362" rx="12" fill="#ffffff"/>
+    <path d="M12,0 H328 A12,12 0 0 1 340,12 V48 H0 V12 A12,12 0 0 1 12,0 Z" fill="#ea580c"/>
+    <text x="16" y="30" fill="#ffffff" font-size="13.5" font-weight="700">潜伏等好价! 中韩半导体(513310) | 10:30</text>
+
+    <rect x="14" y="60" width="312" height="24" rx="5" fill="#fff7ed"/>
+    <text x="22" y="76" fill="#c2410c" font-size="11.5" font-weight="700">审慎复核建议 WAIT_LIMIT · 不追高挂价等回踩</text>
+
+    <text x="16" y="106" fill="#0f172a" font-size="12.5" font-weight="700">中韩半导体ETF (513310)  [T+0 跨境]</text>
+    <text x="16" y="126" fill="#334155" font-size="11.5">• 现价: 3.745 (+2.15%)  |  实时溢价: +2.68%</text>
+    <text x="16" y="144" fill="#c2410c" font-size="11.5" font-weight="700">• 建议等待价: &lt;= 3.650 元再伸爪试探</text>
+
+    <rect x="14" y="156" width="312" height="58" rx="6" fill="#f8fafc" stroke="#fed7aa" stroke-width="1"/>
+    <text x="22" y="173" fill="#c2410c" font-size="11" font-weight="700">二次审慎思考结论 (WAIT_LIMIT):</text>
+    <text x="22" y="190" fill="#334155" font-size="10.8">行业逻辑强但盘中利好滞后、当前偏离均价线</text>
+    <text x="22" y="205" fill="#334155" font-size="10.8">+1.6%，谨防兑现回落，等回踩均线再低吸喵~</text>
+
+    <rect x="14" y="224" width="312" height="28" rx="5" fill="#fffbeb"/>
+    <text x="22" y="242" fill="#b45309" font-size="11" font-weight="600">一键设提醒发我: 盯盘 513310 &lt;= 3.650</text>
+
+    <line x1="14" y1="264" x2="326" y2="264" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="16" y="282" fill="#0f766e" font-size="11" font-weight="600">静默防骚扰汇报: 上午已静默拦截 2 次假突破</text>
+    <text x="16" y="302" fill="#475569" font-size="11">• 纳指ETF(513300): 实时溢价 +8.4% 已自动熔断</text>
+    <text x="16" y="320" fill="#475569" font-size="11">• 创业板AI(159381): 观望 | 支撑 0.815 / 压力 0.870</text>
+    <text x="16" y="344" fill="#64748b" font-size="10.5">只推高确定性信号，常规波动静默拦截不刷屏</text>
+  </g>
+
+  <!-- CARD 3: EOD Review & Self-Evolving Memory -->
+  <g transform="translate(754, 80)" filter="url(#cardShadow)">
+    <rect width="340" height="362" rx="12" fill="#ffffff"/>
+    <path d="M12,0 H328 A12,12 0 0 1 340,12 V48 H0 V12 A12,12 0 0 1 12,0 Z" fill="#7c3aed"/>
+    <text x="16" y="30" fill="#ffffff" font-size="13.5" font-weight="700">盘后收盘总结 &amp; 7日胜率复盘 | 15:05</text>
+
+    <text x="16" y="72" fill="#0f172a" font-size="11.5" font-weight="700">收盘大盘与自选强弱:</text>
+    <text x="16" y="90" fill="#334155" font-size="11">• 上证 +0.58% | 创业板 +1.32% | 科创50 +1.85%</text>
+    <text x="16" y="108" fill="#334155" font-size="11">• 领涨: 芯片半导体、人工智能  |  领跌: 银行防御</text>
+
+    <rect x="14" y="120" width="312" height="66" rx="6" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1"/>
+    <text x="22" y="138" fill="#6d28d9" font-size="11.5" font-weight="700">近 7 日推荐信号自动胜率验证</text>
+    <text x="22" y="157" fill="#1e293b" font-size="11">• 7日滚动信号: 共 7 笔 | 命中 5 笔 | 胜率 71.4%</text>
+    <text x="22" y="175" fill="#15803d" font-size="11" font-weight="600">• 理论均收益: +2.35%  |  本周实盘: 2 笔 (稳健)</text>
+
+    <text x="16" y="206" fill="#0f172a" font-size="11.5" font-weight="700">持仓诊断 &amp; 明日观察:</text>
+    <text x="16" y="224" fill="#334155" font-size="11">• 科创芯片(589160) 浮盈 +2.8%，逻辑完好继续拿</text>
+    <text x="16" y="242" fill="#334155" font-size="11">• 明日关注芯片回踩 5 日线承接，不追高开缺口</text>
+
+    <rect x="14" y="256" width="312" height="52" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="22" y="273" fill="#047857" font-size="11" font-weight="700">模型长期备忘录已自动演进 (memo/)</text>
+    <text x="22" y="290" fill="#334155" font-size="10.8">沉淀芯片放量突破规律，保留主人全部人工叮嘱</text>
+    <text x="22" y="303" fill="#64748b" font-size="10">归档: memo/daily/YYYY-MM-DD.md</text>
+
+    <line x1="14" y1="322" x2="326" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="16" y="344" fill="#64748b" font-size="10.5">发 备忘录 查看记忆 · 发 笔记 xxx 写入永久规则</text>
+  </g>
+</svg>
