@@ -793,22 +793,28 @@ class LLMBrain:
     # 飞书自然语言报单解析兜底
     # ------------------------------------------------------------------
     def parse_natural_trade_message(self, user_text: str) -> Optional[Dict[str, Any]]:
-        """当用户用自然语言在飞书汇报买卖（如‘刚在1.02买了200份科创芯片’）时，用 DeepSeek 提取结构化指令。"""
+        """当用户用自然语言在飞书汇报单笔买卖或整账本多持仓同步时，用 DeepSeek 提取结构化指令。"""
         if not self.api_key:
             return None
         pool_brief = ", ".join(f"{x['symbol']}:{x['name']}" for x in self.etf_pool)
         prompt = (
-            "请从用户发来的飞书交易汇报中提取结构化指令，只输出合法 JSON：\n"
+            "请从用户发来的飞书消息中提取账本/交易结构化指令，只输出合法 JSON：\n"
+            "1) 若用户是在同步/更新/校准整个账本或多个持仓（例如列出总资产、可用资金和 1~N 只现有持仓及份数/市值/成本），输出：\n"
+            '{"intent": "SYNC_PORTFOLIO", "cash": 浮点可用资金或null, "replace_all": true, '
+            '"positions": [{"symbol": "6位代码", "quantity": 整数份数, "avg_cost": 浮点单价或null, "market_value": 浮点市值或null, "bought_today": false, "stop_loss": null, "take_profit": null}]}\n'
+            "2) 若用户是在汇报单笔买入/卖出/改止损止盈/仅改现金，输出：\n"
             '{"intent": "BUY|SELL|SL_TP|CASH|NOTE|UNKNOWN", "symbol": "6位代码或空", '
             '"quantity": 整数份数或0, "price": 浮点单价或0, "stop_loss": 浮点或null, "take_profit": 浮点或null, "buy_thesis": "买入理由或空字符串", "cash": 浮点或null}\n'
+            "注意：若用户只给了市值没给成本价，请把市值填进 market_value、avg_cost 填 null，不要自己瞎编成本价；"
+            "若用户说「更新一下/账本不对/同步持仓/目前持有...」，优先识别为 SYNC_PORTFOLIO。\n"
             f"自选 ETF 列表：{pool_brief}\n"
             f"用户消息：{user_text}"
         )
         try:
             return self._call_deepseek_json(
-                system_role="你是精准的交易指令解析器，只输出合法 JSON。",
+                system_role="你是精准的交易与账本同步指令解析器，只输出合法 JSON。",
                 prompt=prompt,
-                max_tokens=1536,
+                max_tokens=2048,
             )
         except Exception as exc:
             logger.warning("DeepSeek 自然语言报单解析失败: %s", exc)
@@ -843,7 +849,8 @@ class LLMBrain:
             "1. 严格以【当前时间与各市场开休市状态】为准！严禁自行臆测当前时间或误报美股/A股开休市状态；当 A 股休市而美股开盘时，若主人问美股/外盘，优先直接播报下方【实时全球外盘/美股/港股/大宗】里的纳斯达克、标普500、道琼斯、纳指期货、黄金、原油等真实报价，再联动点评对明天 A 股跨境 ETF 的影响；\n"
             "2. 结合实时大盘、外盘联动、主人真实持仓、提到的 ETF 盘口与近7日K线、当日快讯与长期备忘录深度思考后直接回答；\n"
             "3. 回答干脆有深度（常规 180~320 字），给出明确可执行判断（支撑/压力位、要不要追、挂什么低吸价、继续拿着还是减仓），严守 T+0/T+1 制度、100 份整数倍、单笔 <= 50% 和「每周约 5 次低频波段（不设硬锁、宁缺毋滥）」纪律；\n"
-            "4. 保持鲜活可爱的火箭喵喵口吻（自然带「喵~」），绝不编造不存在的行情数据。\n\n"
+            "4. 保持鲜活可爱的火箭喵喵口吻（自然带「喵~」），绝不编造不存在的行情数据；\n"
+            "5. 【铁律】你当前处于只读问答模式，没有修改本地账本的权限！严禁口头假装「已帮你更新账本/已记住持仓」；若主人发来修改持仓或更新现金的指令却落入了问答模式，必须明确告知尚未入库，并请主人发「同步账本 可用资金xxx 持仓...」或 `买了 代码 份数 价格`。\n\n"
             f"【当前时间与各市场开休市状态】\n{market_time_status or '（未提供时间状态）'}\n\n"
             f"【A股大盘与两市广度】\n{indices_markdown}\n\n"
             f"【实时全球外盘/美股/港股/黄金/原油/离岸人民币】\n{global_markdown or '（暂无）'}\n\n"

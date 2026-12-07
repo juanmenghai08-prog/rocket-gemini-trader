@@ -462,6 +462,130 @@ class PortfolioManager:
             self.record_human_journal(info)
             return info
 
+    def sync_portfolio_snapshot(
+        self,
+        positions_input: List[Dict[str, Any]],
+        cash_available: Optional[float] = None,
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+        replace_all: bool = True,
+        source: str = "feishu",
+    ) -> Dict[str, Any]:
+        """整账本/多持仓一键校准落盘（支持自然语言同步全量持仓与可用资金，自动保存撤回快照）。"""
+        quotes = quotes or {}
+        with self._lock:
+            self.ensure_daily_settlement()
+            self._push_undo_snapshot(f"全账本同步({len(positions_input)}只持仓)")
+
+            old_positions = dict(self.state.get("positions", {}))
+            new_positions: Dict[str, Dict[str, Any]] = {} if replace_all else dict(old_positions)
+            synced_items: List[Dict[str, Any]] = []
+            skipped_items: List[str] = []
+            now_date = datetime.now().strftime("%Y-%m-%d")
+            now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            for raw_item in positions_input or []:
+                if not isinstance(raw_item, dict):
+                    continue
+                raw_sym = str(raw_item.get("symbol", "") or "").strip()
+                sym = self.resolve_symbol(raw_sym)
+                if not sym:
+                    skipped_items.append(raw_sym or "未知标的")
+                    continue
+                try:
+                    qty = int(float(raw_item.get("quantity") or 0))
+                except (TypeError, ValueError):
+                    qty = 0
+                if qty <= 0:
+                    new_positions.pop(sym, None)
+                    continue
+
+                meta = self.etf_meta[sym]
+                name = str(meta.get("name", sym))
+                is_t0 = bool(meta.get("is_t0", False))
+                prev = old_positions.get(sym) or {}
+
+                avg_cost = 0.0
+                cost_source = "指定成本"
+                if raw_item.get("avg_cost") and float(raw_item["avg_cost"]) > 0:
+                    avg_cost = float(raw_item["avg_cost"])
+                elif raw_item.get("market_value") and float(raw_item["market_value"]) > 0:
+                    avg_cost = float(raw_item["market_value"]) / qty
+                    cost_source = "按市值折算"
+                elif quotes.get(sym, {}).get("price"):
+                    avg_cost = float(quotes[sym]["price"])
+                    cost_source = "按现价折算"
+                elif prev.get("avg_cost"):
+                    avg_cost = float(prev["avg_cost"])
+                    cost_source = "沿用原成本"
+                if avg_cost <= 0:
+                    skipped_items.append(f"{name}({sym})缺少价格")
+                    continue
+
+                bought_today = bool(raw_item.get("bought_today", False))
+                if is_t0:
+                    avail_qty, locked_qty = qty, 0
+                elif raw_item.get("available_qty") is not None or raw_item.get("locked_qty") is not None:
+                    avail_qty = max(0, int(raw_item.get("available_qty") or 0))
+                    locked_qty = max(0, int(raw_item.get("locked_qty") or max(0, qty - avail_qty)))
+                    if avail_qty + locked_qty != qty:
+                        avail_qty = max(0, qty - locked_qty)
+                elif bought_today:
+                    avail_qty, locked_qty = 0, qty
+                else:
+                    avail_qty, locked_qty = qty, 0
+
+                sl_in = raw_item.get("stop_loss")
+                tp_in = raw_item.get("take_profit")
+                eff_sl = round(float(sl_in), 3) if (sl_in and float(sl_in) > 0) else (prev.get("stop_loss") or round(avg_cost * 0.96, 3))
+                eff_tp = round(float(tp_in), 3) if (tp_in and float(tp_in) > 0) else (prev.get("take_profit") or round(avg_cost * 1.08, 3))
+                thesis = str(raw_item.get("buy_thesis") or prev.get("buy_thesis") or "").strip()[:100]
+
+                new_positions[sym] = {
+                    "name": name,
+                    "total_qty": qty,
+                    "available_qty": avail_qty,
+                    "locked_qty": locked_qty,
+                    "avg_cost": round(avg_cost, 4),
+                    "peak_price": round(max(float(prev.get("peak_price") or avg_cost), avg_cost), 3),
+                    "trailing_stop": prev.get("trailing_stop"),
+                    "is_t0": is_t0,
+                    "stop_loss": eff_sl,
+                    "take_profit": eff_tp,
+                    "buy_thesis": thesis,
+                    "invalidation_rule": prev.get("invalidation_rule") or "默认风控线(-4%止损/+8%止盈，浮盈+6%自动开启移动保本)",
+                    "first_buy_date": prev.get("first_buy_date") or now_date,
+                    "last_buy_time": now_ts,
+                }
+                synced_items.append(
+                    {
+                        "symbol": sym,
+                        "name": name,
+                        "quantity": qty,
+                        "avg_cost": round(avg_cost, 4),
+                        "cost_source": cost_source,
+                        "is_t0": is_t0,
+                        "stop_loss": eff_sl,
+                        "take_profit": eff_tp,
+                    }
+                )
+
+            if cash_available is not None and float(cash_available) >= 0:
+                self.state["cash_available"] = round(float(cash_available), 2)
+            self.state["positions"] = new_positions
+            self._save_state()
+
+            info = {
+                "event": "SYNC_PORTFOLIO",
+                "source": source,
+                "replace_all": replace_all,
+                "cash_available": self.state["cash_available"],
+                "positions_count": len(new_positions),
+                "synced_items": synced_items,
+                "skipped_items": skipped_items,
+            }
+            self.record_human_journal(info)
+            return info
+
     # ------------------------------------------------------------------
     # 移动止盈 / 保本回撤保护：自动刷新持仓期间最高价并上移保护线
     # ------------------------------------------------------------------

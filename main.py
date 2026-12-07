@@ -1007,16 +1007,28 @@ class RocketMeowAssistant:
                 return f"❌ 未在你的 28 只自选 ETF 中识别到 `{trade_m.group(2)}`，请核对代码或名称。"
             return self._execute_feishu_trade(is_buy, sym, qty, price, sl, tp, thesis)
 
-        # 8. 口语/自然语言成交汇报兜底（仅在非提问句时才解析为记账，防止把“现在能买吗”误记成成交）
+        # 8. 口语/自然语言成交汇报与整账本同步兜底（仅在非提问句时才解析为记账，防止把“现在能买吗”误记成成交）
         is_question = any(
             q in text
             for q in ("?", "？", "吗", "么", "呢", "要不要", "能不能", "可以买", "可以卖", "值得", "怎么看", "为啥", "为什么", "建议", "帮我看", "追不追", "要不要追")
         )
-        has_report_clue = any(k in text for k in ("买了", "买入", "建仓", "加仓", "卖了", "卖出", "减仓", "清仓", "成交", "止损", "止盈"))
+        has_report_clue = any(
+            k in text
+            for k in (
+                "买了", "买入", "建仓", "加仓", "卖了", "卖出", "减仓", "清仓", "成交", "止损", "止盈",
+                "账本", "同步", "更新", "校准", "修正", "可用资金", "可用现金", "总资产", "总市值", "持有", "持仓",
+            )
+        )
         if (not is_question) and has_report_clue and re.search(r"\d", text):
             parsed = self.brain.parse_natural_trade_message(text)
+            if (not parsed) or str(parsed.get("intent", "")).upper() in {"", "UNKNOWN", "NOTE"}:
+                fb = self._fallback_parse_portfolio_sync(text)
+                if fb:
+                    parsed = fb
             if parsed:
                 intent = str(parsed.get("intent", "")).upper()
+                if intent == "SYNC_PORTFOLIO":
+                    return self._execute_feishu_portfolio_sync(parsed)
                 sym = self.portfolio.resolve_symbol(str(parsed.get("symbol", "")))
                 if intent in {"BUY", "SELL"} and sym:
                     qty = int(parsed.get("quantity") or 0)
@@ -1029,16 +1041,77 @@ class RocketMeowAssistant:
                 if intent == "SL_TP" and sym:
                     try:
                         res = self.portfolio.update_sl_tp(sym, parsed.get("stop_loss"), parsed.get("take_profit"))
-                        return f"🛡️ 搞定喵！已更新 **{res['name']}**(`{sym}`) 止损 `{res['stop_loss']}` / 止盈 `{res['take_profit']}`"
+                        return ("🛡️🐾 守护线已更新", f"搞定喵！已更新 **{res['name']}**(`{sym}`) 止损 `{res['stop_loss']}` / 止盈 `{res['take_profit']}`", "green")
                     except Exception as exc:
-                        return f"😿 更新失败喵：{exc}"
+                        return ("😿 更新失败", f"更新失败喵：{exc}", "red")
                 if intent == "CASH" and parsed.get("cash") is not None:
                     res = self.portfolio.set_cash(float(parsed["cash"]))
-                    return f"🐟 已校准小鱼干现金为 `{res['cash_available']:.2f}` 元喵~"
+                    return ("🐟🐾 现金已校准", f"已校准小鱼干现金为 `{res['cash_available']:.2f}` 元喵~", "green")
 
         # 9. 火箭喵喵自由 AI 对话（结合实时大盘广度 + 外盘 + 真实持仓 + 点名 ETF K线盘口 + 当日快讯 + 今日作战计划）
         reply_text = self._handle_ai_chat(text)
         return ("💬🐾 火箭喵喵·盘面问答", reply_text, "blue")
+
+    def _fallback_parse_portfolio_sync(self, text: str) -> Optional[Dict[str, Any]]:
+        """当大模型解析超时或失败时，本地正则兜底解析「可用资金 + 多行 6位代码/份数/市值」整账本同步消息。"""
+        cash_m = re.search(r"(?:可用资金|可用现金|现金)\s*[:：=]?\s*(\d+(?:\.\d+)?)", text)
+        cash_val = float(cash_m.group(1)) if cash_m else None
+        positions: List[Dict[str, Any]] = []
+        for line in text.splitlines():
+            code_m = re.search(r"(?<!\d)(\d{6})(?!\d)", line)
+            qty_m = re.search(r"(?:持有|持仓|数量)?\s*(\d+)\s*(?:份|股)", line)
+            if code_m and qty_m:
+                sym = code_m.group(1)
+                qty = int(qty_m.group(1))
+                mv_m = re.search(r"市值\s*[:：=]?\s*(\d+(?:\.\d+)?)", line)
+                cost_m = re.search(r"(?:成本|均价)\s*[:：=]?\s*(\d+(?:\.\d+)?)", line)
+                positions.append(
+                    {
+                        "symbol": sym,
+                        "quantity": qty,
+                        "avg_cost": float(cost_m.group(1)) if cost_m else None,
+                        "market_value": float(mv_m.group(1)) if mv_m else None,
+                        "bought_today": False,
+                    }
+                )
+        if positions or cash_val is not None:
+            return {"intent": "SYNC_PORTFOLIO", "cash": cash_val, "replace_all": bool(positions), "positions": positions}
+        return None
+
+    def _execute_feishu_portfolio_sync(self, parsed: Dict[str, Any]) -> Tuple[str, str, str]:
+        try:
+            snap = self._get_fresh_snapshot(need_premium=False, max_age_sec=60)
+            quotes = snap.get("quotes", {})
+            raw_positions = parsed.get("positions") or []
+            cash_val = parsed.get("cash")
+            replace_all = bool(parsed.get("replace_all", True)) if raw_positions else False
+            res = self.portfolio.sync_portfolio_snapshot(
+                positions_input=raw_positions,
+                cash_available=float(cash_val) if cash_val is not None else None,
+                quotes=quotes,
+                replace_all=replace_all,
+                source="feishu",
+            )
+            val = self.portfolio.get_valuation(quotes)
+            lines = [
+                "✅ **已正式写入本地 `data/portfolio.json` 账本并开启 2 分钟持仓盯盘喵！**",
+                f"- 总资产：**`{val['total_assets']:.2f}`** 元 | 持仓市值：**`{val['market_value']:.2f}`** 元 | 可用现金：**`{val['cash_available']:.2f}`** 元",
+                f"- 累计盈亏：`{val['total_pnl']:+.2f}` 元 (`{val['total_pnl_pct']:+.2f}%`)",
+            ]
+            if res.get("synced_items"):
+                lines.append("\n**📦 已落盘持仓明细**：")
+                for it in res["synced_items"]:
+                    rule = "T+0" if it["is_t0"] else "T+1"
+                    lines.append(
+                        f"- **{it['name']}** (`{it['symbol']}` | `{rule}`) `{it['quantity']}` 份 | "
+                        f"基准价 `{it['avg_cost']:.3f}` ({it['cost_source']}) | 止损 `{it['stop_loss']:.3f}` / 止盈 `{it['take_profit']:.3f}`"
+                    )
+            if res.get("skipped_items"):
+                lines.append(f"\n⚠️ 未识别并跳过：{', '.join(res['skipped_items'])}")
+            lines.append("\n💡 *之后定时战报与 2 分钟盯盘都会严格按此账本执行！如需回滚发 `撤回`，改守护线发 `止损止盈 代码 止损 止盈`。*")
+            return ("✅🐾 账本与持仓已正式同步入库", "\n".join(lines), "green")
+        except Exception as exc:
+            return ("❌ 账本同步失败", f"同步账本失败喵：{exc}", "red")
 
     def _extract_mentioned_symbols(self, text: str) -> List[str]:
         found: List[str] = []
