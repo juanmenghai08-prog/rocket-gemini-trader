@@ -180,8 +180,110 @@ class RocketMeowAssistant:
         self._recent_ai_recs: Dict[str, Dict[str, Any]] = {}
         paths_cfg = config.get("system", {}).get("paths", {})
         self._intraday_plan_path: Path = BASE_DIR / paths_cfg.get("intraday_plan_file", "data/intraday_plan.json")
+        self._pending_orders_path: Path = BASE_DIR / "data" / "pending_orders.json"
         self._chat_history: List[Dict[str, str]] = []
         self._chat_lock = threading.Lock()
+
+    def _save_pending_orders(self, recs: List[Dict[str, Any]], quotes: Dict[str, Dict[str, Any]]) -> None:
+        slip_tick = float(self.config.get("risk_control", {}).get("price_slippage_tick", 0.001))
+        orders: List[Dict[str, Any]] = []
+        now_ts = time.time()
+        for r in recs:
+            act = str(r.get("action", "")).upper()
+            if act not in {"BUY", "ADD", "SELL", "REDUCE"}:
+                continue
+            sym = str(r.get("symbol", "")).zfill(6)
+            is_buy = act in {"BUY", "ADD"}
+            ref_p = float(quotes.get(sym, {}).get("price") or r.get("ref_price") or 0.0)
+            limit_p = round(ref_p + slip_tick, 3) if is_buy else round(max(0.001, ref_p - slip_tick), 3)
+            qty = int(r.get("suggested_qty", 0))
+            if qty <= 0 or limit_p <= 0:
+                continue
+            orders.append(
+                {
+                    "ts": now_ts,
+                    "symbol": sym,
+                    "name": r.get("name", sym),
+                    "is_buy": is_buy,
+                    "action": act,
+                    "position_tier": r.get("position_tier", ""),
+                    "quantity": qty,
+                    "ref_price": limit_p,
+                    "stop_loss": r.get("stop_loss"),
+                    "take_profit": r.get("take_profit"),
+                    "thesis": (r.get("deliberation_summary") or r.get("decision_reason") or "")[:95],
+                }
+            )
+        if not orders:
+            return
+        try:
+            self._pending_orders_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pending_orders_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(orders, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._pending_orders_path)
+        except OSError:
+            pass
+
+    def _load_pending_orders(self) -> List[Dict[str, Any]]:
+        if not self._pending_orders_path.exists():
+            return []
+        try:
+            data = json.loads(self._pending_orders_path.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                return []
+            now_ts = time.time()
+            return [o for o in data if isinstance(o, dict) and (now_ts - float(o.get("ts", 0.0))) <= 14400]
+        except Exception:
+            return []
+
+    def _write_pending_orders_list(self, orders: List[Dict[str, Any]]) -> None:
+        try:
+            self._pending_orders_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pending_orders_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(orders, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._pending_orders_path)
+        except OSError:
+            pass
+
+    def _handle_quick_ack_execution(self, text: str) -> Tuple[str, str, str]:
+        """执行官快捷复命：「已执行」「已执行 1.017」「已执行 2 1.017」「已执行 589160 1.017」。"""
+        orders = self._load_pending_orders()
+        if not orders:
+            return (
+                "ℹ️ 暂无待复命军令",
+                "近 4 小时内没有未确认的军令喵~ 如需手动补记，发 `买了 代码 份数 价格` 或 `卖了 代码 份数 价格` 即可。",
+                "grey",
+            )
+        rest = re.sub(r"^(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)\s*", "", text, flags=re.IGNORECASE).strip()
+        target_idx = 0
+        override_price: Optional[float] = None
+        if rest:
+            for tok in rest.split():
+                if re.fullmatch(r"\d{6}", tok):
+                    for i, o in enumerate(orders):
+                        if str(o.get("symbol")) == tok:
+                            target_idx = i
+                            break
+                elif re.fullmatch(r"[1-9]", tok) and int(tok) <= len(orders):
+                    target_idx = int(tok) - 1
+                elif re.fullmatch(r"\d+(?:\.\d+)?", tok):
+                    override_price = float(tok)
+
+        chosen = orders.pop(target_idx)
+        fill_price = override_price if (override_price and override_price > 0) else float(chosen["ref_price"])
+        res = self._execute_feishu_trade(
+            is_buy=bool(chosen["is_buy"]),
+            symbol=str(chosen["symbol"]),
+            quantity=int(chosen["quantity"]),
+            price=fill_price,
+            stop_loss=chosen.get("stop_loss"),
+            take_profit=chosen.get("take_profit"),
+            buy_thesis=str(chosen.get("thesis") or ""),
+        )
+        self._write_pending_orders_list(orders)
+        if isinstance(res, tuple):
+            return res
+        return ("✅🐾 军令复命入账完成", str(res), "green")
 
     # ------------------------------------------------------------------
     # 当日作战计划持久化（连接 09:10 盘前早报 -> 盘中盯盘 -> 自由问答）
@@ -361,12 +463,18 @@ class RocketMeowAssistant:
                 if not old_id:
                     self.feishu.bind_chat(target_chat_id, "chat_id")
 
+            if briefing.get("ai_traps"):
+                planted = self.monitor.sync_ai_traps(briefing["ai_traps"], self.portfolio.etf_meta, quotes=quotes)
+                if planted:
+                    self.logger.info("[AI自主潜伏] 盘前早报自动布控 %d 条狙击线", len(planted))
+
             self.feishu.send_premarket_briefing(
                 briefing=briefing,
                 overnight_bundle=overnight_bundle,
                 valuation=valuation,
                 unlocked_info=self._last_unlocked_info,
                 overnight_global_markets=global_md,
+                active_traps_summary=self.monitor.format_active_traps_summary(),
             )
             self._update_intraday_plan_from_premarket(briefing)
             if not force:
@@ -616,25 +724,39 @@ class RocketMeowAssistant:
             recs = analysis.get("recommendations") or []
             self._update_intraday_plan_from_recs(recs)
 
-            # 消费已触达的主人自定义价格提醒，防止 2 分钟后重复响铃
             if eval_res.get("hit_custom_alerts"):
                 self.monitor.consume_triggered_alerts(eval_res["hit_custom_alerts"])
 
-            # 跨日清空静默拦截记录
+            if analysis.get("ai_traps"):
+                planted = self.monitor.sync_ai_traps(analysis["ai_traps"], self.portfolio.etf_meta, quotes=quotes)
+                if planted:
+                    self.logger.info("[AI自主潜伏] 本轮自动布控 %d 条狙击线", len(planted))
+
+            applied_stops: List[Dict[str, Any]] = []
+            for adj in analysis.get("adjust_stops") or []:
+                try:
+                    self.portfolio.update_sl_tp(adj["symbol"], stop_loss=adj["new_stop_loss"])
+                    applied_stops.append(adj)
+                    self.logger.info(
+                        "[AI动态锁利] 已自动上移 %s(%s) 止损: %.3f -> %.3f (%s)",
+                        adj["name"],
+                        adj["symbol"],
+                        adj["old_stop_loss"],
+                        adj["new_stop_loss"],
+                        adj["reason"],
+                    )
+                except Exception as exc:
+                    self.logger.debug("自动上移止损跳过 %s: %s", adj.get("symbol"), exc)
+
             today_str = datetime.now().strftime("%Y-%m-%d")
             if self._silent_blocks_date != today_str:
                 self._silent_blocks_date = today_str
                 self._silent_blocks_today = []
 
-            # 【推送在精不在多 · 静默过审制】：
-            # 非定时、非手动、非紧急持仓警报、非自定义到价提醒的盘中异动，
-            # 如果 AI 与二次审慎复核最终无明确买卖建议且无 WAIT_LIMIT 等待价建议（全员观望），
-            # 则静默拦截不弹窗，只在下次 10:30 / 14:00 固定报告中顺带汇总一句！
             has_signal_worth_push = any(
-                (str(r.get("action", "")).upper() in {"BUY", "ADD", "SELL", "REDUCE", "T1_LOCKED_ALERT"})
-                or (str(r.get("deliberation_verdict", "")).upper() == "WAIT_LIMIT")
+                str(r.get("action", "")).upper() in {"BUY", "ADD", "SELL", "REDUCE", "T1_LOCKED_ALERT"}
                 for r in recs
-            )
+            ) or bool(applied_stops)
             if (
                 self._silent_review_gate
                 and (not is_digest)
@@ -657,12 +779,12 @@ class RocketMeowAssistant:
                     }
                 )
                 self.logger.info(
-                    "[静默过审制] 盘中异动 (%s) 经 AI/复核判定无需动手，已静默拦截不弹窗（将汇总至下次定时简报）",
+                    "[静默过审制] 盘中扫描 (%s) 经主脑/CRO 判定暂不下军令（已自动维护潜伏线），静默拦截不弹窗",
                     blocked_syms,
                 )
                 return analysis
 
-            # 推送到飞书
+            self._save_pending_orders(recs, quotes)
             if target_chat_id:
                 old_id, old_type = self.feishu.get_bound_target()
                 if not old_id:
@@ -670,10 +792,9 @@ class RocketMeowAssistant:
 
             silent_note = ""
             if is_digest and self._silent_blocks_today:
-                silent_note = f"本时段已静默拦截 `{len(self._silent_blocks_today)}` 次无动手价值的假波动（{'；'.join(self._silent_blocks_today[-3:])}），省去刷屏打扰喵~"
+                silent_note = f"本时段已静默过滤 `{len(self._silent_blocks_today)}` 次不够格的波动（{'；'.join(self._silent_blocks_today[-3:])}），只出高确定性军令喵~"
                 self._silent_blocks_today = []
 
-            # 卡片展示当前真实的已成交买卖额度（不因未成交推荐虚增额度）
             self.feishu.send_analysis_report(
                 push_reason=push_reason,
                 analysis=analysis,
@@ -683,6 +804,8 @@ class RocketMeowAssistant:
                 has_urgent=has_urgent or has_custom_alert,
                 quota_stats=quota_stats,
                 silent_blocked_note=silent_note,
+                active_traps_summary=self.monitor.format_active_traps_summary(),
+                stop_adjustments=applied_stops,
             )
             if not force:
                 self.feishu.record_push_event(is_alert=(not is_digest and not has_urgent and not has_custom_alert))
@@ -756,6 +879,10 @@ class RocketMeowAssistant:
         # 1. 帮助
         if lower in {"帮助", "help", "/help", "菜单", "指令", "?"}:
             return ("📖🐾 火箭喵喵·指令清单", HELP_TEXT, "blue")
+
+        # 1.2 执行官极速复命：收到军令后只需回「已执行」或「已执行 1.016」自动入账
+        if re.match(r"^(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)(?:\s+.*)?$", text, flags=re.IGNORECASE):
+            return self._handle_quick_ack_execution(text)
 
         # 1.5 免打扰开关
         if lower in {"静音", "勿扰", "免打扰", "暂停推送", "/mute"}:
@@ -843,21 +970,22 @@ class RocketMeowAssistant:
                 return ("😿 未找到标的", f"当前自选池中没有 `{del_wl_m.group(1)}` 喵~", "grey")
             return self._remove_watchlist_symbol(sym)
 
-        # 2.5 自定义价格盯盘提醒（盯盘清单 / 取消盯盘 / 盯盘 589160 <= 0.985 [备注]）
-        if lower in {"盯盘清单", "提醒清单", "我的盯盘", "价格提醒", "/alerts"}:
+        # 2.5 查看当前 AI 自主潜伏狙击线与手动价格提醒
+        if lower in {"盯盘清单", "提醒清单", "我的盯盘", "价格提醒", "潜伏线", "狙击线", "/alerts", "/traps"}:
             alerts = self.monitor.list_price_alerts()
             if not alerts:
                 return (
-                    "⏰🐾 自定义价格盯盘清单",
-                    "当前还没有设置自定义到价提醒喵~\n用法示例：`盯盘 589160 <= 0.985 回踩低吸` 或 `盯盘 513310 >= 3.85 突破观察`",
+                    "🎯🐾 本喵当前潜伏狙击线清单",
+                    "本喵当前尚未布控潜伏线，将在下次盘前早报 / 盘中巡检时根据 K 线与大盘自动埋伏高盈亏比价位喵~",
                     "blue",
                 )
-            lines = ["**⏰ 本喵每 2 分钟正在死死盯着的自定义价格线**："]
+            lines = ["**🎯 本喵每 2 分钟正在死死盯控的潜伏狙击线**："]
             for a in alerts:
+                src_badge = "🎯AI自主潜伏" if a.get("source") == "ai" else "⏰手动提醒"
                 note_s = f"（{a['note']}）" if a.get("note") else ""
-                lines.append(f"- **{a['name']}** (`{a['symbol']}`) `{a['op']} {float(a['target_price']):.3f}`{note_s} · 设于 `{a.get('created_at', '')}`")
-            lines.append("\n💡 发 `取消盯盘 代码` 或 `取消盯盘 全部` 可移除提醒喵~")
-            return ("⏰🐾 自定义价格盯盘清单", "\n".join(lines), "blue")
+                lines.append(f"- `{src_badge}` **{a['name']}** (`{a['symbol']}`) `{a['op']} {float(a['target_price']):.3f}`{note_s} · `{a.get('created_at', '')}`")
+            lines.append("\n💡 本喵会在早报/盘中自动更新和清理过期狙击线；如需手动清除可发 `取消盯盘 代码`。")
+            return ("🎯🐾 本喵当前潜伏狙击线清单", "\n".join(lines), "blue")
 
         cancel_alert_m = re.match(r"^(?:取消盯盘|删除盯盘|取消提醒)\s*(\S*)$", text)
         if cancel_alert_m:

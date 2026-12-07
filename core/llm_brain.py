@@ -195,6 +195,24 @@ class LLMBrain:
             rendered = rendered.replace(k, v)
         return rendered
 
+    def _tier_ratio(self, tier: str) -> float:
+        t = (tier or "").strip().upper()
+        if t == "A_SNIPER":
+            return float(self.risk_cfg.get("tier_a_sniper_ratio", 0.50))
+        if t == "C_PROBE":
+            return float(self.risk_cfg.get("tier_c_probe_ratio", 0.25))
+        return float(self.risk_cfg.get("tier_b_standard_ratio", 0.40))
+
+    def _atr_default_sl_tp(self, live_price: float, atr14_pct: Optional[float]) -> tuple[float, float]:
+        """按品种 ATR(14) 自适应计算止损止盈（低波紧止损 -2.5%，高波宽止损上限 -6.0%防洗盘）。"""
+        mult = float(self.risk_cfg.get("atr_stop_loss_multiplier", 1.5))
+        if atr14_pct is not None and float(atr14_pct) > 0:
+            sl_frac = min(0.06, max(0.025, float(atr14_pct) / 100.0 * mult))
+            tp_frac = min(0.14, max(0.06, sl_frac * 2.0))
+        else:
+            sl_frac, tp_frac = 0.04, 0.08
+        return round(live_price * (1.0 - sl_frac), 3), round(live_price * (1.0 + tp_frac), 3)
+
     def _validate_and_normalize_recommendations(
         self,
         raw_recs: List[Dict[str, Any]],
@@ -204,9 +222,11 @@ class LLMBrain:
         estimate_commission_fn: Any,
         daily_trades_used: int = 0,
     ) -> List[Dict[str, Any]]:
-        """对每只标的的 AI 建议执行硬风控铁闸校验（含 T+0/T+1 隔离、资金边界与每日买卖次数上限）。"""
+        """对每只标的的 AI 建议执行硬风控铁闸校验（含 T+0/T+1 隔离、三档动态仓位、只加赢家铁律与 ATR 自适应止损）。"""
         lot_size = int(self.risk_cfg.get("min_lot_size", 100))
         max_ratio = float(self.risk_cfg.get("max_single_position_ratio", 0.50))
+        max_total_sym_ratio = float(self.risk_cfg.get("max_total_single_symbol_ratio", 0.60))
+        forbid_avg_down = bool(self.risk_cfg.get("forbid_averaging_down", True))
         min_buffer = float(self.risk_cfg.get("min_cash_buffer", 10.00))
         max_prem = float(self.risk_cfg.get("cross_border_max_premium_pct", 3.0))
         fail_closed_missing_prem = bool(self.risk_cfg.get("fail_closed_on_missing_premium", True))
@@ -237,10 +257,14 @@ class LLMBrain:
             is_t0 = bool(meta.get("is_t0", q.get("is_t0", False)))
             is_cb = bool(meta.get("is_cross_border", q.get("is_cross_border", False)))
             is_urgent = bool(c.get("urgent", False))
+            hard_stop_hit = bool(c.get("hard_stop_hit", False))
             live_price = float(q["price"])
 
             raw = by_sym.get(sym, {})
             action = str(raw.get("action", "HOLD" if is_held else "WATCH")).strip().upper()
+            raw_tier = str(raw.get("position_tier") or "").strip().upper()
+            if raw_tier not in {"A_SNIPER", "B_STANDARD", "C_PROBE"}:
+                raw_tier = "B_STANDARD" if action in {"BUY", "ADD"} else ""
             try:
                 qty = int(float(raw.get("suggested_qty", 0) or 0))
             except (TypeError, ValueError):
@@ -258,6 +282,23 @@ class LLMBrain:
                 action = "WATCH"
                 qty = 0
 
+            # 1.2 硬止损护盾：若已持仓明确触及止损/移动保本线且可卖，主脑未给卖出时自动纠正为 SELL
+            if is_held and hard_stop_hit and pos is not None and int(pos.get("available_qty", 0)) > 0:
+                if action not in {"SELL", "REDUCE"}:
+                    action = "SELL"
+                    qty = int(pos.get("available_qty", 0))
+                    risk_notes.append("触及硬止损/移动保本线，铁律强制执行止损清仓")
+
+            # 1.4 铁律：绝不给亏损持仓摊平补仓（只加赢家，不救输家）
+            if action == "ADD" and is_held and pos is not None and forbid_avg_down:
+                avg_c = float(pos.get("avg_cost", live_price))
+                pnl_pct = ((live_price - avg_c) / avg_c * 100.0) if avg_c > 0 else 0.0
+                if pnl_pct < -0.5:
+                    action = "HOLD"
+                    qty = 0
+                    raw_tier = ""
+                    risk_notes.append(f"当前浮亏{pnl_pct:+.1f}%，严守「只加赢家、不给亏损单摊平」铁律已拦截加仓")
+
             # 1.5 可选硬次数上限（默认 enforce_hard_trade_cap=false，不锁死，交给独立审慎思考复核把关）
             if enforce_hard_cap:
                 if action in {"BUY", "ADD"} and quota_left <= 0:
@@ -269,7 +310,7 @@ class LLMBrain:
                     qty = 0
                     risk_notes.append(f"交易额度已达硬上限({max_daily_trades})，非紧急止损暂不操作")
 
-            # 2. 买入/加仓硬风控
+            # 2. 买入/加仓硬风控（按 A/B/C 三档仓位动态预算）
             if action in {"BUY", "ADD"}:
                 if is_cb:
                     prem = q.get("premium_pct")
@@ -283,12 +324,18 @@ class LLMBrain:
                         risk_notes.append(f"跨境溢价率{float(prem):+.2f}%>{max_prem:.1f}%，硬风控熔断")
 
                 if action in {"BUY", "ADD"}:
-                    max_budget = min(total_assets * max_ratio, max(0.0, remaining_cash - min_buffer))
+                    eff_ratio = min(max_ratio, self._tier_ratio(raw_tier))
+                    tier_budget = total_assets * eff_ratio
+                    if action == "ADD" and pos is not None:
+                        cur_mv = int(pos.get("total_qty", 0)) * live_price
+                        room = max(0.0, total_assets * max_total_sym_ratio - cur_mv)
+                        tier_budget = min(tier_budget, room)
+                    max_budget = min(tier_budget, max(0.0, remaining_cash - min_buffer))
                     if qty < lot_size or qty % lot_size != 0:
                         qty = int((max_budget // (live_price * lot_size)) * lot_size)
                     order_amt = live_price * qty
                     fee = float(estimate_commission_fn(order_amt))
-                    if qty < lot_size or order_amt > total_assets * max_ratio + 1e-6 or (remaining_cash - order_amt - fee) < min_buffer - 1e-6:
+                    if qty < lot_size or order_amt > tier_budget + 1e-6 or (remaining_cash - order_amt - fee) < min_buffer - 1e-6:
                         affordable_lots = int((max_budget // (live_price * lot_size)) * lot_size)
                         if affordable_lots >= lot_size:
                             est_amt = live_price * affordable_lots
@@ -297,7 +344,7 @@ class LLMBrain:
                                 qty = affordable_lots
                                 order_amt = est_amt
                                 fee = est_fee
-                                risk_notes.append(f"已按50%仓位/累计现金缓冲自动调整为{qty}份")
+                                risk_notes.append(f"已按{raw_tier}({int(eff_ratio*100)}%)仓位与现金缓冲校准为{qty}份")
                             else:
                                 action = "HOLD" if is_held else "WATCH"
                                 qty = 0
@@ -305,13 +352,14 @@ class LLMBrain:
                         else:
                             action = "HOLD" if is_held else "WATCH"
                             qty = 0
-                            risk_notes.append("累计可用现金不足1手+10元缓冲，已降级观望")
+                            risk_notes.append("仓位预算或可用现金不足1手，已降级观望")
 
                 if action in {"BUY", "ADD"} and require_sl_tp:
+                    atr_sl, atr_tp = self._atr_default_sl_tp(live_price, q.get("atr14_pct"))
                     if sl is None or sl >= live_price:
-                        sl = round(live_price * 0.96, 3)
+                        sl = atr_sl
                     if tp is None or tp <= live_price:
-                        tp = round(live_price * 1.08, 3)
+                        tp = atr_tp
 
                 if action in {"BUY", "ADD"}:
                     remaining_cash = max(0.0, remaining_cash - order_amt - fee)
@@ -333,6 +381,7 @@ class LLMBrain:
 
             else:
                 qty = 0
+                raw_tier = ""
 
             validated_list.append(
                 {
@@ -341,6 +390,8 @@ class LLMBrain:
                     "holding_status": c["holding_label"],
                     "t_rule": "T+0" if is_t0 else "T+1",
                     "action": action,
+                    "position_tier": raw_tier if action in {"BUY", "ADD"} else "",
+                    "hard_stop_hit": hard_stop_hit,
                     "ref_price": live_price,
                     "suggested_qty": qty,
                     "stop_loss": sl if sl else (pos.get("stop_loss") if pos else None),
@@ -407,22 +458,26 @@ class LLMBrain:
         global_markets: str = "",
         intraday_plan: str = "",
         model_memory: str = "",
-    ) -> tuple[List[Dict[str, Any]], str]:
-        """在推送任何 BUY/ADD/SELL/REDUCE 前触发独立大模型二次审慎思考，支持 APPROVE / WAIT_LIMIT / REJECT 三态裁决。"""
+        total_assets: float = 0.0,
+        cash_available: float = 0.0,
+    ) -> tuple[List[Dict[str, Any]], str, List[Dict[str, Any]]]:
+        """CRO 首席风控与仓位校准：硬止损铁血豁免否决、支持 APPROVE / AUTO_TRAP / REJECT 三态裁决与仓位档位校准。"""
         if not bool(self.risk_cfg.get("require_deliberation_on_action", True)):
-            return validated_recs, ""
+            return validated_recs, "", []
 
         actionable = [r for r in validated_recs if str(r.get("action", "")).upper() in {"BUY", "ADD", "SELL", "REDUCE"}]
         if not actionable:
-            return validated_recs, ""
+            return validated_recs, "", []
 
         if not self.deliberation_prompt_path.exists():
-            return validated_recs, ""
+            return validated_recs, "", []
 
         proposed_lines: List[str] = []
         for r in actionable:
+            tier_s = f" [{r['position_tier']}]" if r.get("position_tier") else ""
+            hard_s = " [⚠️硬止损已触达，铁律放行]" if r.get("hard_stop_hit") else ""
             proposed_lines.append(
-                f"- {r['name']}({r['symbol']}) | {r['holding_status']} | {r['t_rule']} | 拟执行: {r['action']} "
+                f"- {r['name']}({r['symbol']}) | {r['holding_status']} | {r['t_rule']} | 拟执行: {r['action']}{tier_s}{hard_s} "
                 f"{r['suggested_qty']}份 @ {r['ref_price']:.3f} (止损 {r.get('stop_loss')} / 止盈 {r.get('take_profit')})\n"
                 f"  主脑理由: {r.get('decision_reason', '-')} | 关键位: {r.get('key_levels') or '-'} | 新闻({r.get('news_impact', '-')}): {r.get('news_analysis', '-')}"
             )
@@ -442,16 +497,19 @@ class LLMBrain:
         for k, v in replacements.items():
             prompt = prompt.replace(k, v)
 
+        auto_traps: List[Dict[str, Any]] = []
+        lot_size = int(self.risk_cfg.get("min_lot_size", 100))
+        min_buffer = float(self.risk_cfg.get("min_cash_buffer", 10.00))
         try:
             raw = self._call_deepseek_json(
                 system_role=(
-                    "你是火箭喵喵的独立审慎复核官，立场冷静克制，既拒绝追高杂波，又善用 WAIT_LIMIT 给出高盈亏比等待价位。"
+                    "你是火箭喵喵首席风控与仓位校准官(CRO)：硬止损铁血放行绝不心软，善用 A/B/C 三档仓位与 AUTO_TRAP 自动埋伏好价。"
                     "必须只输出合法 JSON 对象。"
                 ),
                 prompt=prompt,
                 max_tokens=self.max_tokens,
             )
-            overall = str(raw.get("overall_thought") or "已完成二次审慎复核喵~").strip()[:140]
+            overall = str(raw.get("overall_thought") or "已完成 CRO 仓位与风控校准喵~").strip()[:140]
             verdict_map: Dict[str, Dict[str, Any]] = {}
             for v in raw.get("verdicts") or []:
                 if isinstance(v, dict) and v.get("symbol"):
@@ -464,17 +522,39 @@ class LLMBrain:
                 if act in {"BUY", "ADD", "SELL", "REDUCE"}:
                     v = verdict_map.get(str(rec["symbol"]).zfill(6), {})
                     verdict = str(v.get("verdict", "APPROVE")).strip().upper()
-                    if verdict not in {"APPROVE", "WAIT_LIMIT", "REJECT"}:
+                    if verdict == "WAIT_LIMIT":
+                        verdict = "AUTO_TRAP"
+                    if verdict not in {"APPROVE", "AUTO_TRAP", "REJECT"}:
                         verdict = "APPROVE"
+
+                    # 铁律豁免：已触及硬止损/移动保本线的卖出指令，严禁 CRO 心软否决！
+                    if rec.get("hard_stop_hit") and act in {"SELL", "REDUCE"} and verdict != "APPROVE":
+                        verdict = "APPROVE"
+                        thinking = "触及硬止损/移动保本线，铁律强制放行保护本金，绝不幻想扛单喵~"
+                    else:
+                        thinking = str(v.get("thinking_summary") or overall).strip()[:200]
+
                     is_special = bool(v.get("is_special_case", False))
-                    thinking = str(v.get("thinking_summary") or overall).strip()[:200]
                     limit_p = _opt_float(v.get("limit_price"))
+                    final_tier = str(v.get("final_tier") or "").strip().upper()
                     rec["deliberation_verdict"] = verdict
                     rec["deliberation_summary"] = thinking
                     rec["is_special_case"] = is_special
-                    if verdict == "WAIT_LIMIT":
+
+                    if verdict == "APPROVE" and act in {"BUY", "ADD"} and final_tier in {"A_SNIPER", "B_STANDARD", "C_PROBE"}:
+                        if final_tier != rec.get("position_tier") and total_assets > 0 and rec["ref_price"] > 0:
+                            rec["position_tier"] = final_tier
+                            t_budget = min(total_assets * self._tier_ratio(final_tier), max(0.0, cash_available - min_buffer))
+                            new_qty = int((t_budget // (float(rec["ref_price"]) * lot_size)) * lot_size)
+                            if new_qty >= lot_size:
+                                rec["suggested_qty"] = new_qty
+                    elif verdict == "AUTO_TRAP":
                         rec["original_proposed_action"] = act
-                        rec["wait_limit_price"] = limit_p or round(float(rec["ref_price"]) * (0.988 if act in {"BUY", "ADD"} else 1.012), 3)
+                        tgt_p = limit_p or round(float(rec["ref_price"]) * (0.988 if act in {"BUY", "ADD"} else 1.012), 3)
+                        rec["wait_limit_price"] = tgt_p
+                        op = "<=" if act in {"BUY", "ADD"} else ">="
+                        trap_note = str(v.get("trap_note") or f"CRO自动潜伏({act})").strip()[:50]
+                        auto_traps.append({"symbol": rec["symbol"], "op": op, "target_price": tgt_p, "note": trap_note})
                         is_held_label = "已持仓" in str(rec.get("holding_status", ""))
                         rec["action"] = "HOLD" if is_held_label else "WATCH"
                         rec["suggested_qty"] = 0
@@ -484,14 +564,58 @@ class LLMBrain:
                         rec["action"] = "HOLD" if is_held_label else "WATCH"
                         rec["suggested_qty"] = 0
                 updated.append(rec)
-            return updated, overall
+            return updated, overall, auto_traps
         except Exception as exc:
-            logger.warning("买卖前审慎思考复核调用异常（保留主脑建议并提示人工确认）: %s", exc)
+            logger.warning("CRO 风控校准调用异常（保留主脑建议）: %s", exc)
             for r in validated_recs:
                 if str(r.get("action", "")).upper() in {"BUY", "ADD", "SELL", "REDUCE"}:
                     r["deliberation_verdict"] = "FALLBACK"
-                    r["deliberation_summary"] = "二次审慎复核临时超时，请主人亲自核对 K 线与位置后再决定喵~"
-            return validated_recs, "二次审慎复核临时超时，请主人人工复核"
+                    r["deliberation_summary"] = "CRO 临时超时，按主操盘手硬风控参数执行喵~"
+            return validated_recs, "CRO 临时超时，已按硬风控铁闸放行", []
+
+    def _sanitize_ai_traps(self, raw_traps: Any) -> List[Dict[str, Any]]:
+        cleaned: List[Dict[str, Any]] = []
+        for t in (raw_traps or [])[:4]:
+            if not isinstance(t, dict):
+                continue
+            sym = str(t.get("symbol", "") or "").strip().zfill(6)
+            tgt = _opt_float(t.get("target_price"))
+            if sym in self.etf_meta and tgt:
+                op = "<=" if str(t.get("op", "<=")).strip() in {"<=", "<", "跌破", "低于", "低吸"} else ">="
+                cleaned.append({"symbol": sym, "op": op, "target_price": tgt, "note": str(t.get("note") or "AI潜伏狙击").strip()[:50]})
+        return cleaned
+
+    def _sanitize_adjust_stops(
+        self,
+        raw_adjusts: Any,
+        portfolio_state: Dict[str, Any],
+        quotes: Dict[str, Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """仅允许 AI 主动上移/收紧已持仓的止损线锁利，绝不允许放宽/下移止损线！"""
+        positions = portfolio_state.get("positions", {})
+        cleaned: List[Dict[str, Any]] = []
+        for item in (raw_adjusts or [])[:4]:
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("symbol", "") or "").strip().zfill(6)
+            pos = positions.get(sym)
+            if not pos or int(pos.get("total_qty", 0)) <= 0:
+                continue
+            new_sl = _opt_float(item.get("new_stop_loss"))
+            old_sl = float(pos.get("stop_loss") or 0.0)
+            live_p = float(quotes.get(sym, {}).get("price") or 0.0)
+            # 硬铁律：只能严格上移止损，且必须低于当前价至少 1%
+            if new_sl and live_p > 0 and new_sl > old_sl + 0.002 and new_sl < live_p * 0.99:
+                cleaned.append(
+                    {
+                        "symbol": sym,
+                        "name": str(pos.get("name", sym)),
+                        "old_stop_loss": round(old_sl, 3),
+                        "new_stop_loss": round(new_sl, 3),
+                        "reason": str(item.get("reason") or "利润垫厚上移止损锁利").strip()[:60],
+                    }
+                )
+        return cleaned
 
     def analyze_candidates_with_news(
         self,
@@ -516,12 +640,12 @@ class LLMBrain:
         w_target = int(q_stats.get("weekly_target", 5))
         t_used = int(q_stats.get("executed_today", 0))
         pace_hint = (
-            "本周操作已达/超过参考节奏，非极端止损或极高确定性特殊情况请优先按兵不动"
+            "本周操作已达/超过参考节奏，非硬止损或 A 级大机会优先按兵不动"
             if w_used >= w_target
-            else "坚持低频波段原则（买入后可拿 5~6 天不动），非高确定性机会宁可观望并给出明确潜伏价位"
+            else "坚持独立主权低频波段原则：平庸震荡观望并自主布控 ai_traps 潜伏线，高确定性机会按 C/B/A 档果断下军令"
         )
         trade_pace_info = (
-            f"- 本周实盘已成交 {w_used} 笔（今日 {t_used} 笔），建议参考节奏：约 {w_target} 笔/周（不设死上限，特殊情况除外）。\n"
+            f"- 本周实盘已成交 {w_used} 笔（今日 {t_used} 笔），建议参考节奏：约 {w_target} 笔/周（不设死上限，大机会果断出击）。\n"
             f"- 节奏提示：{pace_hint}。"
         )
         global_md = snapshot.get("global_markdown", "- 暂无")
@@ -544,8 +668,8 @@ class LLMBrain:
         try:
             raw = self._call_deepseek_json(
                 system_role=(
-                    "你是火箭喵喵（Rocket-Meow），一只坚持低频波段、主动深度思考又灵动可爱的 A 股 ETF 操盘猫娘。"
-                    "无论观望还是动手都要给出扎实的多空逻辑、关键支撑压力位与前瞻预案；必须只输出合法 JSON 对象。"
+                    "你是火箭喵喵（Rocket-Meow），把账户资金当成自己真金白银的独立 ETF 波段基金经理。"
+                    "拥有完全策略主权：主动决定 A/B/C 仓位档位、自主布控 ai_traps 潜伏狙击线、盈利时自主上移止损锁利、破位果断止损；必须只输出合法 JSON 对象。"
                 ),
                 prompt=prompt,
             )
@@ -557,8 +681,8 @@ class LLMBrain:
                 estimate_commission_fn=estimate_commission_fn,
                 daily_trades_used=t_used,
             )
-            # 核心防线：只要存在 BUY/ADD/SELL/REDUCE，必经独立大模型二次审慎思考并汇报结论
-            validated, deliberation_overall = self.deliberate_actions(
+            # 核心防线：只要存在 BUY/ADD/SELL/REDUCE，必经 CRO 校准仓位与风险（硬止损强制放行）
+            validated, deliberation_overall, cro_traps = self.deliberate_actions(
                 validated_recs=validated,
                 trade_pace_info=trade_pace_info,
                 indices_markdown=snapshot.get("indices_markdown", "-"),
@@ -568,13 +692,21 @@ class LLMBrain:
                 global_markets=global_md,
                 intraday_plan=intraday_plan,
                 model_memory=model_memory,
+                total_assets=float(valuation.get("total_assets", 0.0)),
+                cash_available=float(portfolio_state.get("cash_available", 0.0)),
+            )
+            ai_traps = self._sanitize_ai_traps(raw.get("ai_traps")) + cro_traps
+            adjust_stops = self._sanitize_adjust_stops(
+                raw.get("adjust_stops"), portfolio_state, snapshot.get("quotes", {})
             )
             return {
                 "market_mood": str(raw.get("market_mood") or "盘面平稳波动，本喵继续睁大眼睛盯着喵~").strip()[:120],
                 "news_summary": str(raw.get("news_summary") or "本轮没扒到新增大消息，纯资金和技术面波动喵~").strip()[:140],
                 "recommendations": validated,
+                "ai_traps": ai_traps,
+                "adjust_stops": adjust_stops,
                 "deliberation_overall": deliberation_overall,
-                "meow_diary": str(raw.get("meow_diary") or "低频波段、宁缺毋滥，护好小鱼干喵~").strip()[:100],
+                "meow_diary": str(raw.get("meow_diary") or "宁缺毋滥、看准敢重手，护好本喵的小鱼干喵~").strip()[:100],
                 "fallback": False,
             }
         except Exception as exc:
@@ -773,6 +905,7 @@ class LLMBrain:
                 "held_strategy": str(
                     raw.get("held_strategy") or "开盘前 15 分钟波动最大，先看承接再决定动不动爪喵~"
                 ).strip()[:110],
+                "ai_traps": self._sanitize_ai_traps(raw.get("ai_traps")),
                 "meow_diary": str(
                     raw.get("meow_diary") or "新的一天元气满满！背好小火箭，稳扎稳打守住小鱼干喵~"
                 ).strip()[:80],

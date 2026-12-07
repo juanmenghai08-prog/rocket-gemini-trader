@@ -13,7 +13,7 @@ import json
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -49,6 +49,7 @@ class SignalMonitor:
         self.watch_rsi_overbought: float = float(m_cfg.get("watch_rsi_overbought", 78.0))
         self.watch_cooldown_sec: int = int(m_cfg.get("watch_cooldown_minutes", 45)) * 60
         self.max_candidates: int = int(m_cfg.get("max_candidates_per_push", 5))
+        self.max_ai_traps: int = int(m_cfg.get("max_ai_traps", 6))
         self.cross_border_max_prem: float = float(r_cfg.get("cross_border_max_premium_pct", 3.0))
 
         self._alert_lock = threading.RLock()
@@ -96,15 +97,27 @@ class SignalMonitor:
         except OSError:
             pass
 
-    def add_price_alert(self, symbol: str, op: str, target_price: float, name: str = "", note: str = "") -> Dict[str, Any]:
+    def add_price_alert(
+        self,
+        symbol: str,
+        op: str,
+        target_price: float,
+        name: str = "",
+        note: str = "",
+        source: str = "user",
+        ttl_days: int = 0,
+    ) -> Dict[str, Any]:
         sym = str(symbol).zfill(6)
         norm_op = "<=" if op in {"<=", "<", "跌破", "低于", "低吸"} else ">="
+        expires = (datetime.now() + timedelta(days=ttl_days)).strftime("%Y-%m-%d") if ttl_days > 0 else ""
         item = {
             "symbol": sym,
             "name": name or sym,
             "op": norm_op,
             "target_price": round(float(target_price), 3),
             "note": str(note or "").strip()[:60],
+            "source": source,
+            "expires_date": expires,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
         with self._alert_lock:
@@ -115,6 +128,89 @@ class SignalMonitor:
             self._price_alerts.append(item)
             self._save_price_alerts()
         return item
+
+    def sync_ai_traps(
+        self,
+        traps: List[Dict[str, Any]],
+        etf_meta: Dict[str, Dict[str, Any]],
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """AI 自主布控潜伏狙击线（自动校验价格合理性、绝不覆盖用户手动线、自动清理过期线并限制上限）。"""
+        if not traps:
+            return []
+        quotes = quotes or {}
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        planted: List[Dict[str, Any]] = []
+        with self._alert_lock:
+            # 清理过期的旧 AI 狙击线
+            self._price_alerts = [
+                a
+                for a in self._price_alerts
+                if not (a.get("source") == "ai" and a.get("expires_date") and str(a["expires_date"]) < today_str)
+            ]
+            for raw in traps:
+                if not isinstance(raw, dict):
+                    continue
+                sym = str(raw.get("symbol", "") or "").strip().zfill(6)
+                if sym not in etf_meta:
+                    continue
+                try:
+                    tgt = round(float(raw.get("target_price") or 0.0), 3)
+                except (TypeError, ValueError):
+                    continue
+                if tgt <= 0:
+                    continue
+                op_raw = str(raw.get("op", "<=")).strip()
+                norm_op = "<=" if op_raw in {"<=", "<", "跌破", "低于", "低吸"} else ">="
+                # 合理性检查：距离当前价超过 ±15% 视为不切实际，跳过
+                live_p = float(quotes.get(sym, {}).get("price") or 0.0)
+                if live_p > 0 and abs(tgt - live_p) / live_p > 0.15:
+                    continue
+                # 不覆盖用户手动设置的同向提醒
+                if any(a.get("source", "user") == "user" and a.get("symbol") == sym and a.get("op") == norm_op for a in self._price_alerts):
+                    continue
+                name = str(etf_meta[sym].get("name", sym))
+                note = str(raw.get("note") or "AI自主潜伏狙击").strip()[:50]
+                item = {
+                    "symbol": sym,
+                    "name": name,
+                    "op": norm_op,
+                    "target_price": tgt,
+                    "note": note,
+                    "source": "ai",
+                    "expires_date": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d"),
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                }
+                self._price_alerts = [
+                    a for a in self._price_alerts if not (a.get("source") == "ai" and a.get("symbol") == sym and a.get("op") == norm_op)
+                ]
+                self._price_alerts.append(item)
+                planted.append(item)
+
+            # 限制 AI 自主狙击线总数 <= max_ai_traps（保留最新）
+            user_alerts = [a for a in self._price_alerts if a.get("source", "user") != "ai"]
+            ai_alerts = [a for a in self._price_alerts if a.get("source") == "ai"][-self.max_ai_traps :]
+            self._price_alerts = user_alerts + ai_alerts
+            if planted:
+                self._save_price_alerts()
+        return planted
+
+    def format_active_traps_summary(self) -> str:
+        """格式化当前正在 2 分钟监控中的 AI 自主狙击线（用于战报/早报透明展示）。"""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        alerts = [
+            a
+            for a in self.list_price_alerts()
+            if not (a.get("source") == "ai" and a.get("expires_date") and str(a["expires_date"]) < today_str)
+        ]
+        if not alerts:
+            return ""
+        parts = []
+        for a in alerts[:6]:
+            tag = "🎯" if a.get("source") == "ai" else "⏰"
+            note_s = f"({a['note']})" if a.get("note") else ""
+            parts.append(f"{tag}**{a['name']}**(`{a['symbol']}`) `{a['op']}{float(a['target_price']):.3f}`{note_s}")
+        return "；".join(parts)
 
     def remove_price_alert(self, symbol: Optional[str] = None) -> int:
         with self._alert_lock:
@@ -268,9 +364,12 @@ class SignalMonitor:
                 market_crash_note = f"{idx['name']}大跌{float(idx['pct_chg']):+.2f}%"
                 break
 
-        # 预处理主人自定义价格提醒
+        # 预处理 AI 自主狙击线 & 主人自定义价格提醒（自动过滤已过期 AI 狙击线）
+        today_str = datetime.now().strftime("%Y-%m-%d")
         custom_alerts_by_sym: Dict[str, List[Dict[str, Any]]] = {}
         for a in self.list_price_alerts():
+            if a.get("source") == "ai" and a.get("expires_date") and str(a["expires_date"]) < today_str:
+                continue
             custom_alerts_by_sym.setdefault(str(a["symbol"]).zfill(6), []).append(a)
 
         for sym, q in quotes.items():
@@ -294,19 +393,27 @@ class SignalMonitor:
             reasons: List[str] = []
             priority = 0.0
             urgent = False
+            hard_stop_hit = False
             custom_hit = False
+            ai_trap_hit = False
 
-            # 0. 检查主人自定义价格盯盘（无论是否持仓、是否在冷静窗，到价即响！）
+            # 0. 检查 AI 自主狙击线 & 主人自定义提醒
             for ca in custom_alerts_by_sym.get(sym, []):
                 op = ca.get("op", "<=")
                 tgt = float(ca.get("target_price", 0.0))
                 matched = (op == "<=" and price <= tgt + 1e-6) or (op == ">=" and price >= tgt - 1e-6)
                 if matched:
                     note_s = f"({ca['note']})" if ca.get("note") else ""
-                    reasons.append(f"⏰触达主人自定义盯盘价 {op}{tgt:.3f}{note_s}")
-                    priority += 105.0
-                    urgent = True
-                    custom_hit = True
+                    is_ai_src = ca.get("source") == "ai"
+                    if is_ai_src:
+                        reasons.append(f"🎯触达AI自主狙击线 {op}{tgt:.3f}{note_s}")
+                        priority += 92.0
+                        ai_trap_hit = True
+                    else:
+                        reasons.append(f"⏰触达主人自定义盯盘价 {op}{tgt:.3f}{note_s}")
+                        priority += 105.0
+                        urgent = True
+                        custom_hit = True
                     hit_custom_alerts.append((sym, op))
 
             if is_held and pos is not None:
@@ -324,10 +431,12 @@ class SignalMonitor:
                     reasons.append(f"⚠️触及止损{float(sl):.3f}({t_hint})")
                     priority += 100.0
                     urgent = True
+                    hard_stop_hit = True
                 elif ts and price <= float(ts):
                     reasons.append(f"🛡️触及移动止盈/保本线{float(ts):.3f}({t_hint})")
                     priority += 98.0
                     urgent = True
+                    hard_stop_hit = True
                 elif tp and price >= float(tp):
                     reasons.append(f"🎯触及止盈{float(tp):.3f}({t_hint})")
                     priority += 95.0
@@ -379,10 +488,12 @@ class SignalMonitor:
                     "reasons": reasons,
                     "priority": priority + 20.0,
                     "urgent": urgent,
+                    "hard_stop_hit": hard_stop_hit,
                     "custom_hit": custom_hit,
+                    "ai_trap_hit": ai_trap_hit,
                 }
                 all_scored.append(entry)
-                if reasons and (is_digest or custom_hit or not self._in_cooldown(sym, urgent=urgent, is_held=True)):
+                if reasons and (is_digest or custom_hit or ai_trap_hit or not self._in_cooldown(sym, urgent=urgent, is_held=True)):
                     triggered.append(entry)
             else:
                 holding_label = "未持仓"
@@ -460,14 +571,16 @@ class SignalMonitor:
                     "reasons": reasons,
                     "priority": priority + abs(pct),
                     "urgent": urgent,
+                    "hard_stop_hit": False,
                     "custom_hit": custom_hit,
+                    "ai_trap_hit": ai_trap_hit,
                 }
                 all_scored.append(entry)
                 if reasons and (
                     custom_hit
                     or (
                         (not in_opening_calm)
-                        and (is_digest or not self._in_cooldown(sym, urgent=False, is_held=False))
+                        and (is_digest or ai_trap_hit or not self._in_cooldown(sym, urgent=False, is_held=False))
                     )
                 ):
                     triggered.append(entry)
@@ -499,24 +612,29 @@ class SignalMonitor:
                     "sector_resonance": [],
                 }
             urgent_or_held = sorted(
-                [x for x in triggered if x["is_held"] or x.get("custom_hit")],
-                key=lambda x: (1 if x["urgent"] else 0, x["priority"]),
+                [x for x in triggered if x["is_held"] or x.get("custom_hit") or x.get("ai_trap_hit")],
+                key=lambda x: (1 if x["urgent"] else 0, 1 if x.get("ai_trap_hit") else 0, x["priority"]),
                 reverse=True,
             )
-            watch_triggered = [x for x in triggered if (not x["is_held"]) and (not x.get("custom_hit"))]
+            watch_triggered = [
+                x for x in triggered if (not x["is_held"]) and (not x.get("custom_hit")) and (not x.get("ai_trap_hit"))
+            ]
             remain = max(0, self.max_candidates - len(urgent_or_held))
             selected = urgent_or_held + self._pick_diversified_watch(watch_triggered, remain)
             has_urgent = any(x.get("urgent") for x in selected)
             has_custom = any(x.get("custom_hit") for x in selected)
+            has_ai_trap = any(x.get("ai_trap_hit") for x in selected)
             has_held = any(x["is_held"] for x in selected)
             if has_custom:
                 push_reason = "⏰🐾 火箭喵喵·自定义盯盘价已触达！"
             elif has_urgent:
-                push_reason = "🚨🐾 火箭喵喵紧急拉响警报！"
+                push_reason = "🚨🐾 火箭喵喵紧急拉响风控警报！"
+            elif has_ai_trap:
+                push_reason = "🎯🐾 火箭喵喵·AI潜伏狙击价已到位！"
             elif has_held:
                 push_reason = "🔔🐾 火箭喵喵·持仓异动速报"
             else:
-                push_reason = "⚡🐾 火箭喵喵·自选波段机会扫描"
+                push_reason = "⚡🐾 火箭喵喵·自选波段狙击扫描"
             should_push = True
 
         # 同板块共振汇总（将所有触发同板块的 ETF 折叠呈现，既不刷屏又不丢信息）
@@ -538,6 +656,7 @@ class SignalMonitor:
             "candidates": selected,
             "has_urgent": any(x.get("urgent") for x in selected),
             "has_custom_alert": any(x.get("custom_hit") for x in selected),
+            "has_ai_trap_hit": any(x.get("ai_trap_hit") for x in selected),
             "hit_custom_alerts": hit_custom_alerts,
             "sector_resonance": sector_resonance,
         }

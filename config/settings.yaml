@@ -1,6 +1,6 @@
 # ==============================================================================
 # Project Rocket-Meow v3.0 — 飞书双向记账 + 2分钟实时 ETF 盯盘 + 增量新闻 AI 决策助手
-# (纯信号监控与辅助决策版，不自动下单；所有交易由你在银河证券手动执行后通过飞书同步)
+# (纯信号监控与辅助决策版，不自动下单；所有交易由你在券商 App 手动执行后通过飞书一键复命同步)
 # ==============================================================================
 
 system:
@@ -42,18 +42,24 @@ system:
 # 资金、费率（免五）与硬风控参数（代码层强制校验，保护小资金本金）
 # ------------------------------------------------------------------------------
 risk_control:
-  initial_capital: 1000.00           # 初始本金（RMB）
+  initial_capital: 1000.00           # 默认初始本金（可在 .env 中用 INITIAL_CAPITAL 覆盖）
   min_lot_size: 100                  # 最小交易单位（100 份/手）
-  max_single_position_ratio: 0.50    # 单笔买入上限（占总资产 50%，约 500 RMB）
+  max_single_position_ratio: 0.50    # 单笔买入上限（A级重仓狙击最高占总资产 50%）
+  max_total_single_symbol_ratio: 0.60 # 盈利加仓后单只标的最高总仓位占比（60%）
+  tier_c_probe_ratio: 0.25           # C级侦察试探仓上限（占总资产 25%）
+  tier_b_standard_ratio: 0.40        # B级标准波段仓上限（占总资产 40%）
+  tier_a_sniper_ratio: 0.50          # A级重仓大笔狙击上限（占总资产 50%）
+  forbid_averaging_down: true        # 铁律：只加赢家，绝不给亏损持仓盲目摊平补仓
+  atr_stop_loss_multiplier: 1.5      # 按品种 ATR(14) 动态定止损倍数（下限 2.5%，上限 6.0%）
   min_cash_buffer: 10.00             # 最低现金缓冲（RMB）
   cross_border_max_premium_pct: 3.0  # 跨境 ETF 溢价率熔断阈值（%）
   fail_closed_on_missing_premium: true  # 跨境 ETF 缺失实时 IOPV 溢价率时禁止建议买入
   require_sl_tp_on_buy: true         # 买入建议必须附带合法止损位与止盈位
   weekly_trade_target: 5             # 低频波段参考节奏：建议每周约 5 次买卖（不设死上限，特殊情况除外）
-  enforce_hard_trade_cap: false      # 不设硬次数锁死，改为每次买卖建议前必经大模型独立审慎复核
-  require_deliberation_on_action: true # 每次触发 BUY/ADD/SELL/REDUCE 前必做二次深度思考并把结论写进卡片
+  enforce_hard_trade_cap: false      # 不设硬次数锁死，改为每次买卖前经首席风控官(CRO)校准仓位与风险
+  require_deliberation_on_action: true # 每次触发买卖前必经 CRO 校准（硬止损强制放行绝不心软）
   commission_rate: 0.0001            # ETF 万分之 1 佣金（无印花税）
-  min_commission: 0.10               # 免五券商（最低 0.10 RMB）
+  min_commission: 0.10               # 默认免五最低佣金（可在 .env 中用 MIN_COMMISSION 覆盖）
   price_slippage_tick: 0.001         # 推荐委托价微让步长（买入+0.001 / 卖出-0.001 方便即时成交）
 
 # ------------------------------------------------------------------------------
@@ -91,7 +97,8 @@ monitor:
   watch_rsi_overbought: 78.0         # RSI(14) ≥ 78 超买警戒
   watch_cooldown_minutes: 45         # 观察池同标的推送冷却（分钟）
   max_candidates_per_push: 5         # 单次合并推送最多深度分析的 ETF 数量（防刷屏）
-  max_daily_alert_pushes: 3          # 每日非紧急盘中异动主动推送上限（持仓止损/移动保本/自定义到价提醒豁免）
+  max_ai_traps: 6                    # AI 自主潜伏狙击线最大同时布控数量
+  max_daily_alert_pushes: 3          # 每日非紧急盘中异动主动推送上限（持仓止损/移动保本/AI到价狙击豁免）
   silent_review_gate: true           # 静默过审制：盘中非紧急异动经 AI 审慎复核若全员无需动手，则静默记账不弹窗打扰
   quiet_mode_after_unacked_days: 2   # 主人连续 >=2 个完整历史推送日未在飞书互动则发一条告知后进入防轰炸静音
 
