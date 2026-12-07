@@ -39,14 +39,14 @@ def _resolve_env(raw_value: str) -> str:
 
 
 HELP_TEXT = (
-    "🚀🐾 **火箭喵喵（Rocket-Meow v4.0 · 独立主权操盘手）飞书指令清单**\n"
-    "1️⃣ **军令一键复命（最常用）**：收到本喵买卖军令下单后，只需回 **`已执行`**（若有滑点回 **`已执行 1.016`**），自动按军令份数/止损止盈/逻辑入账！\n"
-    "2️⃣ **手动买卖 / 整账本同步**：`买了 589160 200 1.015` / `卖了 513310 100 3.75`；或直接发整段「更新账本，可用资金xxx，持有 588230 100份...」自动落盘\n"
-    "3️⃣ **误记后悔药**：`撤回` 或 `撤销`（一键回滚最近一笔操作）\n"
-    "4️⃣ **秒看盘面**（0秒免等 AI）：`持仓`、`行情`、`溢价`、`查 589160`、`潜伏线`（查看本喵正在自动盯控的狙击线）\n"
+    "🚀🐾 **火箭喵喵（Rocket-Meow v4.1 · 独立主权操盘手）飞书指令清单**\n"
+    "1️⃣ **军令极速复命（10分钟内有效，超时自动作废）**：下单后直接回 **`已执行`**、**`已执行 全部`** 或批量滑点 **`已执行1，0.652，已执行2，1.330`**；放弃可回 **`不执行`**\n"
+    "2️⃣ **AI 自然语言直接记账**：像聊天一样汇报多笔买卖/清仓/改止损/同步账本（如「通信和科创都清了，一个0.65一个1.33」「把油气止损调到1.18」），AI 自动解析并经代码校验落盘\n"
+    "3️⃣ **标准快捷记账 & 后悔药**：`买了 589160 200 1.015` / `卖了 513310 100 3.75`；记错随时发 **`撤回`** 一键回滚\n"
+    "4️⃣ **秒看盘面**（0秒免等 AI）：`持仓`、`行情`、`溢价`、`查 589160`、`潜伏线`\n"
     "5️⃣ **动态自选池**：`自选池` 查看列表；`加自选 510300`（跨境加 `T+0`）；`删自选 510300`\n"
-    "6️⃣ **AI 深度战报 & 长期记忆**：`早报` / `分析` / `复盘` | `备忘录` / `笔记 xxx` / `整理记忆`\n"
-    "7️⃣ **免打扰 & 自由问答**：`静音` / `恢复推送`；随时直接提问，结合实时行情与快讯解答喵~"
+    "6️⃣ **AI 完整报告 & 长期记忆**：`早报` / `分析` / `复盘` | `备忘录` / `笔记 xxx`（或直接说「记住以后...」） / `整理记忆`\n"
+    "7️⃣ **免打扰 & 自由问答**：`静音` / `恢复推送`；随时直接提问，结合实时行情、快讯与待执行军令解答喵~"
 )
 
 
@@ -409,7 +409,7 @@ class FeishuBot:
         )
         if briefing.get("meow_diary"):
             lines.append(f"> 🚀🐱 {briefing['meow_diary']}")
-        lines.append("💬 *09:30 起本喵每 2 分钟自主巡检潜伏！出军令后你只需下单并回一句 `已执行`（或 `已执行 实际价`）即可喵~*")
+        lines.append("💬 *09:30 起本喵每 2 分钟自主巡检潜伏！出军令后 10 分钟内有效，下单后回 `已执行`（或批量报成交价）即可自动入账喵~*")
 
         return self.send_card(title, "\n".join(lines), template="wathet")
 
@@ -425,6 +425,8 @@ class FeishuBot:
         silent_blocked_note: str = "",
         active_traps_summary: str = "",
         stop_adjustments: Optional[List[Dict[str, Any]]] = None,
+        is_digest: bool = False,
+        order_ttl_minutes: int = 10,
     ) -> bool:
         recs = analysis.get("recommendations") or []
         quotes = snapshot.get("quotes", {})
@@ -470,10 +472,16 @@ class FeishuBot:
 
         lines: List[str] = []
 
+        # === 置顶军令状区（修复飞书 Markdown：不用 ##，多笔空行隔开，卖出不写挂止损，标注10分钟自动作废） ===
         if actionable:
-            lines.append("## ⚡ 【火箭喵喵军令 · 执行官直接照单操作】")
-            if analysis.get("deliberation_overall"):
-                lines.append(f"> 🧠 **CRO 风控与仓位校准**：{analysis['deliberation_overall']}")
+            if analysis.get("fallback"):
+                lines.append("⚠️ **【本地硬风控降级】AI 大脑临时超时，以下仅放行真实触及硬止损的保命单**")
+            lines.append(f"**⚡ 火箭喵喵军令 · 执行官直接照单操作（{order_ttl_minutes}分钟内有效，超时自动作废）**")
+            if analysis.get("deliberation_overall") and not analysis.get("fallback"):
+                cro_short = str(analysis["deliberation_overall"]).strip()
+                if not is_digest:
+                    cro_short = cro_short[:85]
+                lines.append(f"> 🧠 **CRO 校准**：{cro_short}")
             for idx_i, r in enumerate(actionable, start=1):
                 sym = str(r["symbol"]).zfill(6)
                 act = str(r["action"]).upper()
@@ -487,19 +495,44 @@ class FeishuBot:
                 sl = r.get("stop_loss")
                 tp = r.get("take_profit")
                 sltp_s = f" | 止损 `{float(sl):.3f}` / 止盈 `{float(tp):.3f}`" if (is_buy_act and sl and tp) else ""
-                hard_s = " `⚠️硬止损铁律执行`" if r.get("hard_stop_hit") else ""
-                delib_s = r.get("deliberation_summary") or r.get("decision_reason") or ""
+                hard_s = " `⚠️硬止损铁律`" if r.get("hard_stop_hit") else ""
+                delib_s = str(r.get("deliberation_summary") or r.get("decision_reason") or "").strip()
+                if not is_digest and len(delib_s) > 95:
+                    delib_s = delib_s[:93] + "…"
                 idx_tag = f"#{idx_i} " if len(actionable) > 1 else ""
-                quick_ack = "已执行" if len(actionable) == 1 else f"已执行 {idx_i}"
+                lines.append("")
+                lines.append(f"**{idx_tag}{act_badge} {r['name']} (`{sym}`)** [{t_rule}]{tier_s}{hard_s}")
+                lines.append(f"- 委托价：**`{limit_p:.3f}`** 元（现价 `{ref_p:.3f}` 微让1跳） × 数量：**`{qty}`** 份{sltp_s}")
+                if delib_s:
+                    lines.append(f"- 🧠 **依据**：{delib_s}")
+            lines.append("")
+            if len(actionable) == 1:
+                only_buy = str(actionable[0].get("action", "")).upper() in {"BUY", "ADD"}
+                tail_note = "自动记账+挂好止损" if only_buy else "自动平仓记账"
+                lines.append(f"✅ **复命**：下单后回 **`已执行`**（有滑点回 `已执行 实际价`，{tail_note}）；不做回 **`不执行`**（**{order_ttl_minutes}分钟内有效**）")
+            else:
                 lines.append(
-                    f"**{idx_tag}{act_badge} {r['name']} (`{sym}`)** [{t_rule}]{tier_s}{hard_s}\n"
-                    f"- 委托价：**`{limit_p:.3f}`** 元（现价 `{ref_p:.3f}` 微让1跳） × 数量：**`{qty}`** 份{sltp_s}\n"
-                    + (f"- 🧠 **出手依据**：{delib_s}\n" if delib_s else "")
-                    + f"- ✅ 下单后只需回我：**`{quick_ack}`**（有滑点回 `{quick_ack} 实际成交价`，自动记账+挂好止损）"
+                    f"✅ **批量复命**：全做回 **`已执行 全部`**，有滑点回 **`已执行1，成交价1，已执行2，成交价2`**；不做回 **`不执行`**（**{order_ttl_minutes}分钟内有效**）"
                 )
+
+            # 【盘中纯军令极简模式】：非定时/手动报告时，绝不附带整页大分析，一屏 3 秒看完直接下单！
+            if not is_digest:
+                if stop_adjustments:
+                    adj_s = "；".join(
+                        f"**{a['name']}**(`{a['symbol']}`) `{a['old_stop_loss']:.3f}` → **`{a['new_stop_loss']:.3f}`**"
+                        for a in stop_adjustments
+                    )
+                    lines.append(f"🛡️ **同步上移止损**：{adj_s}")
+                lines.append("---")
+                lines.append(
+                    f"🐟 **账本**：总资产 `{valuation['total_assets']:.2f}` | 现金 `{valuation['cash_available']:.2f}` | "
+                    f"持仓 `{len(valuation['positions'])}` 只 | 累计 `{valuation['total_pnl']:+.2f}` (`{valuation['total_pnl_pct']:+.2f}%`)"
+                )
+                return self.send_card(title, "\n".join(lines), template=template)
+
             lines.append("---")
         elif auto_traps_recs:
-            lines.append("## 🎯 【已自动布控 2 分钟潜伏狙击线 · 无需你手动设置】")
+            lines.append("**🎯 已自动布控 2 分钟潜伏狙击线 · 无需你手动设置**")
             if analysis.get("deliberation_overall"):
                 lines.append(f"> 🧠 **CRO 校准结论**：{analysis['deliberation_overall']}")
             for r in auto_traps_recs:
@@ -513,7 +546,7 @@ class FeishuBot:
                 )
             lines.append("---")
         elif analysis.get("deliberation_overall"):
-            lines.append(f"> 🧠 **CRO 已拦截本次冲动单**：{analysis['deliberation_overall']}")
+            lines.append(f"> 🧠 **CRO 风控提示**：{analysis['deliberation_overall']}")
             lines.append("---")
 
         if stop_adjustments:
@@ -614,7 +647,9 @@ class FeishuBot:
             lines.append("**🚨 守护线触发警报**: " + "；".join(valuation["triggers"]))
         if analysis.get("meow_diary"):
             lines.append(f"> 🚀🐱 {analysis['meow_diary']}")
-        lines.append("💬 *执行官快捷：收到军令下单后回 `已执行`（或 `已执行 成交价`）；平时可发 `持仓` / `行情` / `潜伏线` / `撤回` 喵~*")
+        lines.append(
+            f"💬 *执行官快捷：军令 {order_ttl_minutes} 分钟内回 `已执行`（或批量报成交价），也可直接用大白话报单；平时可发 `持仓` / `行情` / `潜伏线` / `撤回` 喵~*"
+        )
 
         return self.send_card(title, "\n".join(lines), template=template)
 

@@ -4,7 +4,7 @@
 1. 精准记录用户通过飞书汇报的每一笔实盘买入/卖出，清楚区分【已持仓】与【未持仓观察池】；
 2. 严格区分 T+0（7 只跨境 ETF 当日买入立即可卖）与 T+1（21 只 A 股/沪深港 ETF 当日买入进入 locked_qty，
    次日 09:15 或跨日启动自动解冻）；
-3. 按银河证券免五费率（万分之 1、最低 0.10 元、免印花税）自动扣费并计算真实浮盈亏与已实现盈亏；
+3. 按券商免五费率（默认万分之 1、最低 0.10 元、免印花税，可自定义）自动扣费并计算真实浮盈亏与已实现盈亏；
 4. 维护双轨追加式日志（agent_journal.jsonl & human_journal.jsonl），持续喂给 DeepSeek 作为复盘记忆。
 """
 
@@ -176,13 +176,13 @@ class PortfolioManager:
             return json.loads(json.dumps(self.state))
 
     def estimate_commission(self, amount: float) -> float:
-        """银河免五 ETF 佣金估算（万分之 1，最低 0.10 RMB，免印花税）。"""
+        """ETF 佣金估算（默认万分之 1、最低 0.10 RMB，免印花税）。"""
         if amount <= 0:
             return 0.0
         return round(max(amount * self.commission_rate, self.min_commission), 2)
 
-    def resolve_symbol(self, query: str) -> Optional[str]:
-        """根据 6 位代码或中文名称关键字解析自选池内的 ETF 代码。"""
+    def resolve_symbol(self, query: str, preferred_symbols: Optional[List[str]] = None) -> Optional[str]:
+        """根据 6 位代码或中文名称关键字解析自选池内的 ETF 代码（消歧优先级：指定偏好/待执行军令 > 当前已持仓 > 名称最短）。"""
         q = str(query or "").strip()
         if not q:
             return None
@@ -193,18 +193,27 @@ class PortfolioManager:
         q_lower = q.lower().replace("etf", "").strip()
         if not q_lower:
             return None
-        # 1. 精确/前缀匹配名称
-        matches: List[Tuple[int, str]] = []
+
+        pref_set = {str(s).zfill(6) for s in (preferred_symbols or []) if s}
+        with self._lock:
+            held_set = {
+                str(sym).zfill(6)
+                for sym, pos in self.state.get("positions", {}).items()
+                if int(pos.get("total_qty", 0)) > 0
+            }
+
+        # 1. 精确名称匹配优先，模糊子串按「偏好/军令 > 当前持仓 > 名称最短」消歧
+        matches: List[Tuple[int, int, int, str]] = []
         for sym, meta in self.etf_meta.items():
             name = str(meta.get("name", "")).lower()
             name_clean = name.replace("etf", "")
             if q_lower == name_clean or q_lower == name:
                 return sym
             if q_lower in name or name_clean in q_lower:
-                matches.append((len(name_clean), sym))
+                matches.append((0 if sym in pref_set else 1, 0 if sym in held_set else 1, len(name_clean), sym))
         if matches:
-            matches.sort(key=lambda x: x[0])
-            return matches[0][1]
+            matches.sort(key=lambda x: (x[0], x[1], x[2]))
+            return matches[0][3]
         return None
 
     # ------------------------------------------------------------------

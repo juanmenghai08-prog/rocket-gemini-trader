@@ -180,14 +180,20 @@ class RocketMeowAssistant:
         self._recent_ai_recs: Dict[str, Dict[str, Any]] = {}
         paths_cfg = config.get("system", {}).get("paths", {})
         self._intraday_plan_path: Path = BASE_DIR / paths_cfg.get("intraday_plan_file", "data/intraday_plan.json")
+        self._pending_order_ttl_min: int = max(1, int(config.get("monitor", {}).get("pending_order_ttl_minutes", 10)))
+        self._pending_order_ttl_sec: int = self._pending_order_ttl_min * 60
         self._pending_orders_path: Path = BASE_DIR / "data" / "pending_orders.json"
         self._chat_history: List[Dict[str, str]] = []
         self._chat_lock = threading.Lock()
 
+    # ------------------------------------------------------------------
+    # 待执行军令持久化（10分钟内有效，超时自动作废；支持批量复命与取消）
+    # ------------------------------------------------------------------
     def _save_pending_orders(self, recs: List[Dict[str, Any]], quotes: Dict[str, Dict[str, Any]]) -> None:
         slip_tick = float(self.config.get("risk_control", {}).get("price_slippage_tick", 0.001))
-        orders: List[Dict[str, Any]] = []
+        new_orders: List[Dict[str, Any]] = []
         now_ts = time.time()
+        new_syms: set[str] = set()
         for r in recs:
             act = str(r.get("action", "")).upper()
             if act not in {"BUY", "ADD", "SELL", "REDUCE"}:
@@ -199,7 +205,8 @@ class RocketMeowAssistant:
             qty = int(r.get("suggested_qty", 0))
             if qty <= 0 or limit_p <= 0:
                 continue
-            orders.append(
+            new_syms.add(sym)
+            new_orders.append(
                 {
                     "ts": now_ts,
                     "symbol": sym,
@@ -214,27 +221,37 @@ class RocketMeowAssistant:
                     "thesis": (r.get("deliberation_summary") or r.get("decision_reason") or "")[:95],
                 }
             )
-        if not orders:
+        if not new_orders:
             return
-        try:
-            self._pending_orders_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._pending_orders_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(orders, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self._pending_orders_path)
-        except OSError:
-            pass
+        existing_active = [o for o in self._load_pending_orders() if str(o.get("symbol", "")).zfill(6) not in new_syms]
+        self._write_pending_orders_list(new_orders + existing_active)
 
-    def _load_pending_orders(self) -> List[Dict[str, Any]]:
+    def _load_pending_orders_split(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """返回 (10分钟内有效军令, 10~60分钟内刚超时作废的军令)，用于严格作废校验与上下文说明。"""
         if not self._pending_orders_path.exists():
-            return []
+            return [], []
         try:
             data = json.loads(self._pending_orders_path.read_text(encoding="utf-8"))
             if not isinstance(data, list):
-                return []
+                return [], []
             now_ts = time.time()
-            return [o for o in data if isinstance(o, dict) and (now_ts - float(o.get("ts", 0.0))) <= 14400]
+            active: List[Dict[str, Any]] = []
+            recently_expired: List[Dict[str, Any]] = []
+            for o in data:
+                if not isinstance(o, dict):
+                    continue
+                age = now_ts - float(o.get("ts", 0.0))
+                if age <= self._pending_order_ttl_sec:
+                    active.append(o)
+                elif age <= 3600:
+                    recently_expired.append(o)
+            return active, recently_expired
         except Exception:
-            return []
+            return [], []
+
+    def _load_pending_orders(self) -> List[Dict[str, Any]]:
+        active, _ = self._load_pending_orders_split()
+        return active
 
     def _write_pending_orders_list(self, orders: List[Dict[str, Any]]) -> None:
         try:
@@ -245,45 +262,196 @@ class RocketMeowAssistant:
         except OSError:
             pass
 
-    def _handle_quick_ack_execution(self, text: str) -> Tuple[str, str, str]:
-        """执行官快捷复命：「已执行」「已执行 1.017」「已执行 2 1.017」「已执行 589160 1.017」。"""
-        orders = self._load_pending_orders()
-        if not orders:
+    def _remove_matching_pending_order(self, symbol: str, is_buy: bool) -> None:
+        sym_z = str(symbol).zfill(6)
+        active = self._load_pending_orders()
+        remaining = [o for o in active if not (str(o.get("symbol", "")).zfill(6) == sym_z and bool(o.get("is_buy")) == is_buy)]
+        if len(remaining) != len(active):
+            self._write_pending_orders_list(remaining)
+
+    def _format_pending_orders_context(self) -> str:
+        active, expired = self._load_pending_orders_split()
+        now_ts = time.time()
+        lines: List[str] = []
+        for idx, o in enumerate(active, start=1):
+            rem = max(0, int(self._pending_order_ttl_sec - (now_ts - float(o.get("ts", 0.0)))))
+            side = "买入/加仓" if o.get("is_buy") else "卖出/减仓"
+            lines.append(
+                f"- #{idx} [有效, 剩余{rem // 60}分{rem % 60:02d}秒] {side} {o.get('name', o['symbol'])}({o['symbol']}) "
+                f"{o.get('quantity', 0)}份 参考价 {float(o.get('ref_price', 0)):.3f}"
+            )
+        for o in expired[:4]:
+            side = "买入/加仓" if o.get("is_buy") else "卖出/减仓"
+            lines.append(
+                f"- [已超时作废 >{self._pending_order_ttl_min}分钟, 禁止用已执行复命] {side} "
+                f"{o.get('name', o['symbol'])}({o['symbol']}) {o.get('quantity', 0)}份 参考价 {float(o.get('ref_price', 0)):.3f}"
+            )
+        return "\n".join(lines)
+
+    def _handle_cancel_pending(self, text: str) -> Tuple[str, str, str]:
+        """执行官放弃/跳过当前待执行军令：「不执行」「取消军令」「不执行 2」。"""
+        active = self._load_pending_orders()
+        if not active:
+            return ("ℹ️ 当前无有效待执行军令", "当前没有未过期的军令需要取消喵~", "grey")
+        rest = re.sub(r"^(?:不执行|取消军令|放弃军令|跳过军令|作废军令|不买|不卖|放弃|跳过)\s*", "", text, flags=re.IGNORECASE).strip()
+        if not rest or rest in {"全部", "all", "*"}:
+            cnt = len(active)
+            self._write_pending_orders_list([])
+            return ("🗑️🐾 已作废全部待执行军令", f"收到喵！已将当前 `{cnt}` 笔待执行军令全部标记作废，不会再误触发复命。", "grey")
+        tokens = re.sub(r"[,，、;；:：]+", " ", rest).split()
+        drop_indices: set[int] = set()
+        for tok in tokens:
+            if re.fullmatch(r"\d{6}", tok):
+                for i, o in enumerate(active):
+                    if str(o.get("symbol", "")).zfill(6) == tok:
+                        drop_indices.add(i)
+            elif re.fullmatch(r"[1-9]", tok) and int(tok) <= len(active):
+                drop_indices.add(int(tok) - 1)
+        if not drop_indices:
+            return ("🤔 未识别要取消的军令编号", "请发 `不执行`（清空全部）或 `不执行 1` / `不执行 2` 喵~", "orange")
+        dropped = [active[i] for i in sorted(drop_indices)]
+        remaining = [o for i, o in enumerate(active) if i not in drop_indices]
+        self._write_pending_orders_list(remaining)
+        names = "、".join(f"{o.get('name', o['symbol'])}({o['symbol']})" for o in dropped)
+        return ("🗑️🐾 已取消指定军令", f"收到喵！已作废：**{names}**（剩余有效军令 `{len(remaining)}` 笔）。", "grey")
+
+    def _handle_quick_ack_execution(self, text: str) -> Optional[Tuple[str, str, str]]:
+        """执行官极速复命（支持无空格、中英文逗号、单笔与批量多笔，严格校验 10 分钟有效期）。"""
+        active, expired = self._load_pending_orders_split()
+        if not active:
+            if expired:
+                brief = "、".join(
+                    f"{'买' if o.get('is_buy') else '卖'}{o.get('name', o['symbol'])}({o['symbol']})"
+                    for o in expired[:4]
+                )
+                return (
+                    f"⏰ 军令已超过 {self._pending_order_ttl_min} 分钟自动作废",
+                    (
+                        f"上条军令（**{brief}**）已超过 **{self._pending_order_ttl_min} 分钟**未回复，系统已按规定自动判为无效，避免误按过时价格记账喵~\n"
+                        "💡 若你已经实际成交，直接用大白话报给本喵即可自动入账，例如：\n"
+                        "- `通信和科创都卖了，0.652 和 1.330` 或 `卖了 159695 100 0.652`"
+                    ),
+                    "orange",
+                )
             return (
-                "ℹ️ 暂无待复命军令",
-                "近 4 小时内没有未确认的军令喵~ 如需手动补记，发 `买了 代码 份数 价格` 或 `卖了 代码 份数 价格` 即可。",
+                "ℹ️ 暂无有效待复命军令",
+                f"近 {self._pending_order_ttl_min} 分钟内没有未确认的军令喵~ 如需补记成交，直接发大白话（如「通信卖在 0.652」）或 `买了/卖了 代码 份数 价格` 即可。",
                 "grey",
             )
-        rest = re.sub(r"^(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)\s*", "", text, flags=re.IGNORECASE).strip()
-        target_idx = 0
-        override_price: Optional[float] = None
-        if rest:
-            for tok in rest.split():
-                if re.fullmatch(r"\d{6}", tok):
-                    for i, o in enumerate(orders):
-                        if str(o.get("symbol")) == tok:
-                            target_idx = i
-                            break
-                elif re.fullmatch(r"[1-9]", tok) and int(tok) <= len(orders):
-                    target_idx = int(tok) - 1
-                elif re.fullmatch(r"\d+(?:\.\d+)?", tok):
-                    override_price = float(tok)
 
-        chosen = orders.pop(target_idx)
-        fill_price = override_price if (override_price and override_price > 0) else float(chosen["ref_price"])
-        res = self._execute_feishu_trade(
-            is_buy=bool(chosen["is_buy"]),
-            symbol=str(chosen["symbol"]),
-            quantity=int(chosen["quantity"]),
-            price=fill_price,
-            stop_loss=chosen.get("stop_loss"),
-            take_profit=chosen.get("take_profit"),
-            buy_thesis=str(chosen.get("thesis") or ""),
+        cleaned = re.sub(
+            r"(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned_norm = re.sub(r"[,，、;；:：@价元!！]+", " ", cleaned).strip()
+
+        if cleaned_norm in {"", "全部", "全执行", "全做了", "都执行了", "都做了", "全买", "全卖", "all"}:
+            plan: List[Tuple[int, Optional[float]]] = [(i, None) for i in range(len(active))]
+        else:
+            if re.search(r"[\u4e00-\u9fffA-Za-z]", cleaned_norm):
+                return None
+            tokens = [t for t in cleaned_norm.split() if t]
+            plan = []
+            cur_idx: Optional[int] = None
+            cur_price: Optional[float] = None
+            for i_tok, tok in enumerate(tokens):
+                next_tok = tokens[i_tok + 1] if i_tok + 1 < len(tokens) else ""
+                matched_sym_idx: Optional[int] = None
+                if re.fullmatch(r"\d{6}", tok):
+                    for idx_o, o in enumerate(active):
+                        if str(o.get("symbol", "")).zfill(6) == tok:
+                            matched_sym_idx = idx_o
+                            break
+                if matched_sym_idx is not None:
+                    if cur_idx is not None:
+                        plan.append((cur_idx, cur_price))
+                    cur_idx, cur_price = matched_sym_idx, None
+                    continue
+
+                is_valid_ord = re.fullmatch(r"[1-9]", tok) is not None and int(tok) <= len(active)
+                next_is_decimal = bool(re.fullmatch(r"\d+\.\d+", next_tok))
+                if is_valid_ord and (cur_idx is None or cur_price is not None or next_is_decimal):
+                    if cur_idx is not None:
+                        plan.append((cur_idx, cur_price))
+                    cur_idx, cur_price = int(tok) - 1, None
+                    continue
+
+                if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+                    val = float(tok)
+                    if cur_idx is None:
+                        if len(active) == 1:
+                            cur_idx, cur_price = 0, val
+                        else:
+                            return None
+                    elif cur_price is None:
+                        cur_price = val
+                    else:
+                        return None
+                else:
+                    return None
+            if cur_idx is not None:
+                plan.append((cur_idx, cur_price))
+
+        if not plan:
+            return None
+
+        seen_indices: set[int] = set()
+        results_ok: List[str] = []
+        results_err: List[str] = []
+        done_indices: set[int] = set()
+        for idx_o, override_p in plan:
+            if idx_o in seen_indices or idx_o < 0 or idx_o >= len(active):
+                continue
+            seen_indices.add(idx_o)
+            chosen = active[idx_o]
+            fill_price = override_p if (override_p and override_p > 0) else float(chosen["ref_price"])
+            res = self._execute_feishu_trade(
+                is_buy=bool(chosen["is_buy"]),
+                symbol=str(chosen["symbol"]),
+                quantity=int(chosen["quantity"]),
+                price=fill_price,
+                stop_loss=chosen.get("stop_loss"),
+                take_profit=chosen.get("take_profit"),
+                buy_thesis=str(chosen.get("thesis") or ""),
+            )
+            if isinstance(res, tuple) and res[2] == "red":
+                results_err.append(f"❌ #{idx_o + 1} {chosen.get('name', chosen['symbol'])}：{res[1]}")
+            else:
+                done_indices.add(idx_o)
+                side_cn = "买入" if chosen["is_buy"] else "卖出"
+                results_ok.append(
+                    f"✅ #{idx_o + 1} {side_cn} **{chosen.get('name', chosen['symbol'])}**(`{chosen['symbol']}`) "
+                    f"`{chosen['quantity']}` 份 @ **`{fill_price:.3f}`**"
+                )
+
+        remaining = [o for i, o in enumerate(active) if i not in done_indices]
+        self._write_pending_orders_list(remaining)
+
+        val = self.portfolio.get_valuation(self._get_fresh_snapshot(need_premium=False, max_age_sec=60).get("quotes", {}))
+        if len(plan) == 1 and len(results_ok) == 1 and not results_err:
+            only_idx = next(iter(done_indices))
+            chosen = active[only_idx]
+            body = (
+                f"{results_ok[0]}\n"
+                f"- 最新可用现金：**`{val['cash_available']:.2f}`** 元 | 当前持仓：`{len(val['positions'])}` 只\n"
+                + (f"- 剩余未复命军令：`{len(remaining)}` 笔\n" if remaining else "")
+                + "💡 *若价格有误，发 `撤回` 可一键回滚喵~*"
+            )
+            return ("✅🐾 军令复命入账完成", body, "green" if chosen["is_buy"] else "orange")
+
+        lines = [f"**已批量完成 `{len(results_ok)}` 笔军令复命入账喵！**"]
+        lines.extend(results_ok)
+        lines.extend(results_err)
+        lines.append("---")
+        lines.append(
+            f"🐟 **最新账本**：总资产 `{val['total_assets']:.2f}` 元 | 可用现金 **`{val['cash_available']:.2f}`** 元 | 持仓 `{len(val['positions'])}` 只"
         )
-        self._write_pending_orders_list(orders)
-        if isinstance(res, tuple):
-            return res
-        return ("✅🐾 军令复命入账完成", str(res), "green")
+        if remaining:
+            lines.append(f"⏳ 还有 `{len(remaining)}` 笔有效军令待复命（不做可回 `不执行`）。")
+        lines.append("💡 *若某笔价格有误，发 `撤回` 可逐笔回滚喵~*")
+        return ("✅🐾 批量军令复命入账完成", "\n".join(lines), "green" if not results_err else "orange")
 
     # ------------------------------------------------------------------
     # 当日作战计划持久化（连接 09:10 盘前早报 -> 盘中盯盘 -> 自由问答）
@@ -806,6 +974,8 @@ class RocketMeowAssistant:
                 silent_blocked_note=silent_note,
                 active_traps_summary=self.monitor.format_active_traps_summary(),
                 stop_adjustments=applied_stops,
+                is_digest=is_digest,
+                order_ttl_minutes=self._pending_order_ttl_min,
             )
             if not force:
                 self.feishu.record_push_event(is_alert=(not is_digest and not has_urgent and not has_custom_alert))
@@ -880,9 +1050,15 @@ class RocketMeowAssistant:
         if lower in {"帮助", "help", "/help", "菜单", "指令", "?"}:
             return ("📖🐾 火箭喵喵·指令清单", HELP_TEXT, "blue")
 
-        # 1.2 执行官极速复命：收到军令后只需回「已执行」或「已执行 1.016」自动入账
-        if re.match(r"^(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)(?:\s+.*)?$", text, flags=re.IGNORECASE):
-            return self._handle_quick_ack_execution(text)
+        # 1.2 执行官极速复命（10分钟内有效，支持无空格、逗号和批量多笔）：如「已执行1，0.652，已执行2，1.330」
+        if re.match(r"^(?:已执行|执行完成|成交|搞定|下单了|已下单|复命|ok)(?:[\s,，、;；:：!！\d].*|$)", text, flags=re.IGNORECASE):
+            ack_res = self._handle_quick_ack_execution(text)
+            if ack_res is not None:
+                return ack_res
+
+        # 1.3 放弃/取消待执行军令：「不执行」「不执行 2」「取消军令」
+        if re.match(r"^(?:不执行|取消军令|放弃军令|跳过军令|作废军令)(?:[\s,，、\d].*|$)", text, flags=re.IGNORECASE):
+            return self._handle_cancel_pending(text)
 
         # 1.5 免打扰开关
         if lower in {"静音", "勿扰", "免打扰", "暂停推送", "/mute"}:
@@ -1133,52 +1309,284 @@ class RocketMeowAssistant:
             sl, tp, thesis = self._parse_sl_tp_extras(text)
             if not sym:
                 return f"❌ 未在你的 28 只自选 ETF 中识别到 `{trade_m.group(2)}`，请核对代码或名称。"
-            return self._execute_feishu_trade(is_buy, sym, qty, price, sl, tp, thesis)
+            res_t = self._execute_feishu_trade(is_buy, sym, qty, price, sl, tp, thesis)
+            if not (isinstance(res_t, tuple) and res_t[2] == "red"):
+                self._remove_matching_pending_order(sym, is_buy)
+            return res_t
 
-        # 8. 口语/自然语言成交汇报与整账本同步兜底（仅在非提问句时才解析为记账，防止把“现在能买吗”误记成成交）
+        # 8. AI 统一指令解析与安全写账路由（支持口语多笔买卖/清仓/军令复命/改止损/同步账本/长期备忘，Python硬校验落盘）
         is_question = any(
             q in text
-            for q in ("?", "？", "吗", "么", "呢", "要不要", "能不能", "可以买", "可以卖", "值得", "怎么看", "为啥", "为什么", "建议", "帮我看", "追不追", "要不要追")
+            for q in ("?", "？", "吗", "么", "呢", "要不要", "能不能", "可以买", "可以卖", "值得", "怎么看", "为啥", "为什么", "建议", "帮我看", "追不追", "要不要追", "如果")
         )
-        has_report_clue = any(
+        has_action_clue = any(
             k in text
             for k in (
-                "买了", "买入", "建仓", "加仓", "卖了", "卖出", "减仓", "清仓", "成交", "止损", "止盈",
-                "账本", "同步", "更新", "校准", "修正", "可用资金", "可用现金", "总资产", "总市值", "持有", "持仓",
+                "买了", "买入", "建仓", "加仓", "卖了", "卖出", "清了", "清仓", "减仓", "平了", "平仓",
+                "成交", "执行", "复命", "止损", "止盈", "账本", "同步", "更新", "校准", "修正",
+                "可用资金", "可用现金", "总资产", "总市值", "持有", "持仓", "现金",
+                "不执行", "跳过", "放弃", "取消", "撤回", "撤销", "记住", "以后", "别再", "不要再",
+                "均已", "全卖", "全清", "都卖", "都买", "成本",
             )
         )
-        if (not is_question) and has_report_clue and re.search(r"\d", text):
-            parsed = self.brain.parse_natural_trade_message(text)
-            if (not parsed) or str(parsed.get("intent", "")).upper() in {"", "UNKNOWN", "NOTE"}:
+        active_pending, expired_pending = self._load_pending_orders_split()
+        if (not is_question) and (has_action_clue or bool(active_pending) or bool(expired_pending)):
+            state_now = self.portfolio.get_state_snapshot()
+            snap_quotes = self._last_snapshot.get("quotes", {}) if self._last_snapshot else {}
+            with self._chat_lock:
+                hist_copy = list(self._chat_history)
+            routed = self.brain.route_user_instruction(
+                user_text=text,
+                portfolio_state=state_now,
+                pending_orders_context=self._format_pending_orders_context(),
+                live_quotes=snap_quotes,
+                chat_history=hist_copy,
+            )
+            if routed:
+                ai_exec_res = self._execute_ai_routed_actions(routed, text)
+                if ai_exec_res is not None:
+                    with self._chat_lock:
+                        self._chat_history.append({"role": "user", "content": text[:200]})
+                        self._chat_history.append({"role": "assistant", "content": f"[{ai_exec_res[0]}] {ai_exec_res[1][:260]}"})
+                        if len(self._chat_history) > 10:
+                            del self._chat_history[:-10]
+                    return ai_exec_res
+            else:
                 fb = self._fallback_parse_portfolio_sync(text)
                 if fb:
-                    parsed = fb
-            if parsed:
-                intent = str(parsed.get("intent", "")).upper()
-                if intent == "SYNC_PORTFOLIO":
-                    return self._execute_feishu_portfolio_sync(parsed)
-                sym = self.portfolio.resolve_symbol(str(parsed.get("symbol", "")))
-                if intent in {"BUY", "SELL"} and sym:
-                    qty = int(parsed.get("quantity") or 0)
-                    price = float(parsed.get("price") or 0.0)
-                    sl = parsed.get("stop_loss")
-                    tp = parsed.get("take_profit")
-                    thesis = str(parsed.get("buy_thesis") or "").strip()
-                    if qty > 0 and price > 0:
-                        return self._execute_feishu_trade(intent == "BUY", sym, qty, price, sl, tp, thesis)
-                if intent == "SL_TP" and sym:
-                    try:
-                        res = self.portfolio.update_sl_tp(sym, parsed.get("stop_loss"), parsed.get("take_profit"))
-                        return ("🛡️🐾 守护线已更新", f"搞定喵！已更新 **{res['name']}**(`{sym}`) 止损 `{res['stop_loss']}` / 止盈 `{res['take_profit']}`", "green")
-                    except Exception as exc:
-                        return ("😿 更新失败", f"更新失败喵：{exc}", "red")
-                if intent == "CASH" and parsed.get("cash") is not None:
-                    res = self.portfolio.set_cash(float(parsed["cash"]))
-                    return ("🐟🐾 现金已校准", f"已校准小鱼干现金为 `{res['cash_available']:.2f}` 元喵~", "green")
+                    return self._execute_feishu_portfolio_sync(fb)
 
-        # 9. 火箭喵喵自由 AI 对话（结合实时大盘广度 + 外盘 + 真实持仓 + 点名 ETF K线盘口 + 当日快讯 + 今日作战计划）
+        # 9. 火箭喵喵自由 AI 对话（结合实时大盘广度 + 外盘 + 真实持仓 + 待执行军令 + 点名 ETF K线盘口 + 当日快讯 + 今日作战计划）
         reply_text = self._handle_ai_chat(text)
         return ("💬🐾 火箭喵喵·盘面问答", reply_text, "blue")
+
+    def _execute_ai_routed_actions(self, routed: Dict[str, Any], raw_text: str) -> Optional[Tuple[str, str, str]]:
+        """执行 AI 统一路由器输出的结构化动作数组（全部经由 Python 硬风控与 10 分钟 TTL 校验，绝不让 AI 直接改文件）。"""
+        mode = str(routed.get("mode", "CHAT_ONLY")).strip().upper()
+        if mode == "NEED_CLARIFICATION":
+            q = str(routed.get("clarify_question") or "主人，这条记账指令还缺一点关键信息（比如成交价或标的），麻烦补充一句本喵立刻入账喵~").strip()
+            return ("🤔🐾 请主人确认一下细节", q, "orange")
+        if mode != "EXECUTE_ACTIONS":
+            return None
+
+        actions = routed.get("actions") or []
+        if not isinstance(actions, list) or not actions:
+            return None
+
+        active_orders, expired_orders = self._load_pending_orders_split()
+        pending_syms = [str(o.get("symbol", "")).zfill(6) for o in active_orders]
+        ok_lines: List[str] = []
+        err_lines: List[str] = []
+        touched_ledger = False
+
+        for act in actions[:10]:
+            if not isinstance(act, dict):
+                continue
+            atype = str(act.get("type", "")).strip().upper()
+
+            if atype == "ACK_PENDING":
+                if not active_orders:
+                    if expired_orders:
+                        err_lines.append(f"⏰ 军令已超过 {self._pending_order_ttl_min} 分钟自动作废，无法按旧军令复命；请直接报标的与实际成交价")
+                    else:
+                        err_lines.append("ℹ️ 当前没有有效待执行军令")
+                    continue
+                target_idx: Optional[int] = None
+                raw_idx = act.get("index")
+                raw_sym = self.portfolio.resolve_symbol(str(act.get("symbol") or ""), preferred_symbols=pending_syms)
+                if raw_idx is not None:
+                    try:
+                        idx_i = int(raw_idx) - 1
+                        if 0 <= idx_i < len(active_orders):
+                            target_idx = idx_i
+                    except (TypeError, ValueError):
+                        pass
+                if target_idx is None and raw_sym:
+                    for i, o in enumerate(active_orders):
+                        if str(o.get("symbol", "")).zfill(6) == raw_sym:
+                            target_idx = i
+                            break
+                if target_idx is None and len(active_orders) == 1:
+                    target_idx = 0
+                if target_idx is None:
+                    err_lines.append("⚠️ 未匹配到对应的有效待执行军令")
+                    continue
+                chosen = active_orders[target_idx]
+                try:
+                    p_ov = float(act["price"]) if act.get("price") is not None else 0.0
+                except (TypeError, ValueError):
+                    p_ov = 0.0
+                fill_p = p_ov if p_ov > 0 else float(chosen["ref_price"])
+                res = self._execute_feishu_trade(
+                    is_buy=bool(chosen["is_buy"]),
+                    symbol=str(chosen["symbol"]),
+                    quantity=int(chosen["quantity"]),
+                    price=fill_p,
+                    stop_loss=chosen.get("stop_loss"),
+                    take_profit=chosen.get("take_profit"),
+                    buy_thesis=str(chosen.get("thesis") or ""),
+                )
+                if isinstance(res, tuple) and res[2] == "red":
+                    err_lines.append(f"❌ {chosen.get('name', chosen['symbol'])}：{res[1]}")
+                else:
+                    touched_ledger = True
+                    side_cn = "买入" if chosen["is_buy"] else "卖出"
+                    ok_lines.append(
+                        f"✅ 复命{side_cn} **{chosen.get('name', chosen['symbol'])}**(`{chosen['symbol']}`) "
+                        f"`{chosen['quantity']}` 份 @ **`{fill_p:.3f}`**"
+                    )
+                    active_orders.pop(target_idx)
+                    self._write_pending_orders_list(active_orders)
+
+            elif atype == "CANCEL_PENDING":
+                if not active_orders:
+                    ok_lines.append("ℹ️ 当前已无待执行军令")
+                    continue
+                raw_idx = act.get("index")
+                raw_sym = self.portfolio.resolve_symbol(str(act.get("symbol") or ""), preferred_symbols=pending_syms)
+                if raw_idx is None and not raw_sym:
+                    cnt = len(active_orders)
+                    active_orders = []
+                    self._write_pending_orders_list([])
+                    ok_lines.append(f"🗑️ 已取消全部 `{cnt}` 笔待执行军令")
+                else:
+                    dropped_name = ""
+                    if raw_idx is not None:
+                        try:
+                            idx_i = int(raw_idx) - 1
+                            if 0 <= idx_i < len(active_orders):
+                                dropped = active_orders.pop(idx_i)
+                                dropped_name = f"{dropped.get('name', dropped['symbol'])}({dropped['symbol']})"
+                        except (TypeError, ValueError):
+                            pass
+                    if not dropped_name and raw_sym:
+                        for i, o in enumerate(active_orders):
+                            if str(o.get("symbol", "")).zfill(6) == raw_sym:
+                                dropped = active_orders.pop(i)
+                                dropped_name = f"{dropped.get('name', dropped['symbol'])}({dropped['symbol']})"
+                                break
+                    self._write_pending_orders_list(active_orders)
+                    if dropped_name:
+                        ok_lines.append(f"🗑️ 已取消军令：**{dropped_name}**")
+
+            elif atype in {"BUY", "SELL"}:
+                is_buy = atype == "BUY"
+                sym = self.portfolio.resolve_symbol(str(act.get("symbol") or ""), preferred_symbols=pending_syms)
+                if not sym:
+                    err_lines.append(f"❌ 未识别标的 `{act.get('symbol')}`")
+                    continue
+                try:
+                    price = float(act.get("price") or 0.0)
+                except (TypeError, ValueError):
+                    price = 0.0
+                try:
+                    qty = int(float(act.get("quantity") or 0))
+                except (TypeError, ValueError):
+                    qty = 0
+                if (not is_buy) and (qty <= 0 or bool(act.get("sell_all"))):
+                    pos_cur = self.portfolio.get_state_snapshot().get("positions", {}).get(sym)
+                    if pos_cur and int(pos_cur.get("available_qty", 0)) > 0:
+                        qty = int(pos_cur["available_qty"])
+                if price <= 0:
+                    err_lines.append(f"⚠️ **{self.portfolio.etf_meta[sym]['name']}**(`{sym}`) 缺少合法成交价，未入账（请补充成交价）")
+                    continue
+                if qty <= 0:
+                    err_lines.append(f"⚠️ **{self.portfolio.etf_meta[sym]['name']}**(`{sym}`) 缺少合法份数或当前无可卖持仓，未入账")
+                    continue
+                res = self._execute_feishu_trade(
+                    is_buy=is_buy,
+                    symbol=sym,
+                    quantity=qty,
+                    price=price,
+                    stop_loss=act.get("stop_loss"),
+                    take_profit=act.get("take_profit"),
+                    buy_thesis=str(act.get("buy_thesis") or ""),
+                )
+                if isinstance(res, tuple) and res[2] == "red":
+                    err_lines.append(f"❌ {self.portfolio.etf_meta[sym]['name']}({sym})：{res[1]}")
+                else:
+                    touched_ledger = True
+                    self._remove_matching_pending_order(sym, is_buy)
+                    side_cn = "买入" if is_buy else "卖出"
+                    ok_lines.append(
+                        f"✅ {side_cn} **{self.portfolio.etf_meta[sym]['name']}**(`{sym}`) `{qty}` 份 @ **`{price:.3f}`**"
+                    )
+
+            elif atype == "SYNC_PORTFOLIO":
+                res = self._execute_feishu_portfolio_sync(act)
+                if len(actions) == 1:
+                    return res
+                if res[2] == "red":
+                    err_lines.append(f"❌ 账本同步失败：{res[1]}")
+                else:
+                    touched_ledger = True
+                    ok_lines.append("✅ 已完成全量账本与持仓同步")
+
+            elif atype == "SET_CASH":
+                try:
+                    c_val = float(act.get("cash"))
+                    res_c = self.portfolio.set_cash(c_val)
+                    touched_ledger = True
+                    ok_lines.append(f"✅ 可用现金已校准为 **`{res_c['cash_available']:.2f}`** 元")
+                except Exception as exc:
+                    err_lines.append(f"❌ 现金校准失败：{exc}")
+
+            elif atype == "UPDATE_SL_TP":
+                sym = self.portfolio.resolve_symbol(str(act.get("symbol") or ""), preferred_symbols=pending_syms)
+                if not sym:
+                    err_lines.append(f"❌ 未识别改止损标的 `{act.get('symbol')}`")
+                    continue
+                try:
+                    res_s = self.portfolio.update_sl_tp(sym, act.get("stop_loss"), act.get("take_profit"))
+                    touched_ledger = True
+                    ok_lines.append(
+                        f"🛡️ 已更新 **{res_s['name']}**(`{sym}`) 止损 `{res_s['stop_loss']}` / 止盈 `{res_s['take_profit']}`"
+                    )
+                except Exception as exc:
+                    err_lines.append(f"❌ 更新守护线失败：{exc}")
+
+            elif atype == "UNDO":
+                try:
+                    res_u = self.portfolio.undo_last_action()
+                    touched_ledger = True
+                    ok_lines.append(f"↩️ 已撤回：**{res_u['reverted_desc']}**")
+                except Exception as exc:
+                    err_lines.append(f"❌ 撤回失败：{exc}")
+
+            elif atype == "ADD_NOTE":
+                note = str(act.get("note") or "").strip()[:140]
+                if note:
+                    self.portfolio.record_human_journal({"event": "MANUAL_NOTE", "note": note})
+                    self.memory.append_human_note(note)
+                    ok_lines.append(f"📝 已记入长期操盘备忘录：`{note}`")
+
+        if not ok_lines and not err_lines:
+            return None
+
+        lines: List[str] = []
+        brief_note = str(routed.get("brief_ack_note") or "").strip()
+        if brief_note:
+            lines.append(f"**{brief_note}**")
+        lines.extend(ok_lines)
+        lines.extend(err_lines)
+        if touched_ledger:
+            snap_q = self._get_fresh_snapshot(need_premium=False, max_age_sec=60).get("quotes", {})
+            val = self.portfolio.get_valuation(snap_q)
+            held_brief = (
+                "、".join(f"{p['name']}({p.get('total_qty', 0)}份)" for p in val.get("positions", []))
+                if val.get("positions")
+                else "空仓"
+            )
+            lines.append("---")
+            lines.append(
+                f"🐟 **最新账本**：总资产 `{val['total_assets']:.2f}` 元 | 可用现金 **`{val['cash_available']:.2f}`** 元 | "
+                f"持仓：`{held_brief}`"
+            )
+            lines.append("💡 *以上已正式写入 `data/portfolio.json`；若有任何误判，发 `撤回` 一键回滚喵~*")
+
+        tpl = "green" if (ok_lines and not err_lines) else ("orange" if ok_lines else "red")
+        title = "✅🐾 AI 已解析并完成账本更新" if (touched_ledger and ok_lines) else ("📝🐾 指令已执行" if ok_lines else "⚠️ 指令未完成入账")
+        return (title, "\n".join(lines), tpl)
 
     def _fallback_parse_portfolio_sync(self, text: str) -> Optional[Dict[str, Any]]:
         """当大模型解析超时或失败时，本地正则兜底解析「可用资金 + 多行 6位代码/份数/市值」整账本同步消息。"""
@@ -1316,6 +1724,7 @@ class RocketMeowAssistant:
             fresh_news_markdown=chat_news_md,
             intraday_plan=self._format_intraday_plan(),
             market_time_status=self.fetcher.get_market_session_status(),
+            pending_orders_summary=self._format_pending_orders_context(),
         )
 
         with self._chat_lock:
@@ -1536,7 +1945,7 @@ class RocketMeowAssistant:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Project Rocket-Meow v3.0 — 飞书双向记账 + 2分钟 ETF 实时盯盘助手")
+    parser = argparse.ArgumentParser(description="Project Rocket-Meow v4.1 — 独立主权操盘手 · 飞书 AI 双向记账 + 2分钟 ETF 盯盘")
     parser.add_argument("--config", type=str, default=str(BASE_DIR / "config" / "settings.yaml"))
     parser.add_argument("--scan-test", action="store_true", help="仅拉取一次实时大盘+28只ETF指标打印验收（不调LLM、不推飞书）")
     parser.add_argument("--once", action="store_true", help="立即执行一次完整分析（含增量新闻+AI+飞书推送）")
@@ -1654,13 +2063,13 @@ def main() -> None:
         return
 
     print("============================================================")
-    print("  🚀🐾 Project Rocket-Meow v3.1 (火箭喵喵 ETF 盯盘与飞书助手)")
-    print("  - 09:05 日切解冻 T+1 + 刷新 28 只 ETF 80日历史 K 线")
-    print("  - 09:10 盘前总结（隔夜外盘真实涨跌 + 200 条电报）")
-    print("  - 09:30-15:00 每 2 分钟盯盘（ATR自适应 + 4类波段买点 + 静默过审）")
-    print("  - 10:30 / 14:00 每日 2 次盘中固定报告")
+    print("  🚀🐾 Project Rocket-Meow v4.1 (独立主权操盘手 · AI双向记账)")
+    print("  - 09:05 日切解冻 T+1 + 刷新自选 ETF 80日历史 K 线")
+    print("  - 09:10 盘前总结（隔夜外盘真实涨跌 + 200 条电报 + AI潜伏线）")
+    print("  - 09:30-15:00 每 2 分钟盯盘（极简军令卡 · 10分钟自动作废 · 静默过审）")
+    print("  - 10:30 / 14:00 每日 2 次盘中完整报告")
     print("  - 15:05 盘后收盘总结 + 7 日胜率 + 模型记忆自动演进")
-    print("  - 飞书双向异步长连接（支持 行情/溢价/查/盯盘/撤回/静音/自由问答）")
+    print("  - 飞书双向异步长连接（支持 批量复命 / AI自然语言记账 / 撤回 / 动态自选池）")
     print("============================================================")
 
     # 后台启动飞书双向 WebSocket 长连接 + 前台运行 2 分钟定时盯盘调度器
@@ -1757,10 +2166,11 @@ def main() -> None:
     )
 
     logger.info(
-        "Project Rocket-Meow v3.0 已启动 | 自选=%d只ETF (7 T+0 + 21 T+1) | 盘前早报=%s | 盘中每%d分钟盯盘 | 定时战报=%s | 收盘复盘=%s | 飞书双向长连接=%s",
+        "Project Rocket-Meow v4.1 已启动 | 自选=%d只ETF | 盘前早报=%s | 盘中每%d分钟盯盘 | 军令有效期=%d分钟 | 定时战报=%s | 收盘复盘=%s | 飞书双向长连接=%s",
         len(app.fetcher.etf_pool),
         premarket_time,
         interval_min,
+        app._pending_order_ttl_min,
         ", ".join(digest_times),
         eod_review_time,
         "已开启" if ws_started else "未开启(请配FEISHU_APP_ID/SECRET)",

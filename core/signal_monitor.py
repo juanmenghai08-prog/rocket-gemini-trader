@@ -34,7 +34,7 @@ class SignalMonitor:
         self.held_vol_ratio: float = float(m_cfg.get("held_volume_ratio_alert", 2.0))
         self.market_crash_alert_pct: float = float(m_cfg.get("market_crash_alert_pct", -1.8))
         self.held_cooldown_sec: int = int(m_cfg.get("held_cooldown_minutes", 30)) * 60
-        self.sl_tp_cooldown_sec: int = int(m_cfg.get("trigger_sl_tp_cooldown_minutes", 10)) * 60
+        self.sl_tp_cooldown_sec: int = int(m_cfg.get("trigger_sl_tp_cooldown_minutes", 15)) * 60
 
         self.opening_calm_end: str = str(m_cfg.get("opening_calm_window_end", "09:45"))
         self.watch_pct_alert: float = float(m_cfg.get("watch_pct_alert", 3.5))
@@ -442,11 +442,13 @@ class SignalMonitor:
                     priority += 95.0
                     urgent = True
 
-                # 大盘系统性大跌保护：仅在持仓且当日翻绿时触发持仓风控体检
+                # 大盘系统性大跌保护：触发 30 分钟冷却的持仓风控体检（不标 urgent，避免绕过静默过审与降级盲卖）
                 if market_crash_note and pct <= -0.8:
                     reasons.append(f"🌧️大盘系统性风控({market_crash_note})")
                     priority += 70.0
-                    urgent = True
+
+                eff_stop = max(float(sl or 0.0), float(ts or 0.0))
+                stop_gap_pct = round(((price - eff_stop) / eff_stop) * 100.0, 2) if eff_stop > 0 else None
 
                 # 已持仓跨境 ETF 出现高溢价套利窗口（未持仓绝不触发，避免刷屏）
                 if q.get("is_cross_border") and prem is not None and prem >= (self.cross_border_max_prem + 1.5):
@@ -489,6 +491,8 @@ class SignalMonitor:
                     "priority": priority + 20.0,
                     "urgent": urgent,
                     "hard_stop_hit": hard_stop_hit,
+                    "effective_stop": round(eff_stop, 3) if eff_stop > 0 else None,
+                    "stop_gap_pct": stop_gap_pct,
                     "custom_hit": custom_hit,
                     "ai_trap_hit": ai_trap_hit,
                 }

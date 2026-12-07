@@ -274,7 +274,8 @@ class MarketFetcher:
 
         if ak is not None:
             try:
-                cal_df = ak.tool_trade_date_hist_sina()
+                cal_fn = getattr(ak, "calendar_trade_date_hist_sina", None) or getattr(ak, "tool_trade_date_hist_sina", None)
+                cal_df = cal_fn() if cal_fn is not None else None
                 if cal_df is not None and not cal_df.empty:
                     col = cal_df.columns[0]
                     dates = {str(x)[:10] for x in cal_df[col].tolist()}
@@ -1533,6 +1534,11 @@ class MarketFetcher:
             else:
                 prem = "MISSING" if q.get("is_cross_border") else "-"
             reasons = "、".join(c.get("reasons", [])) or "定时播报"
+            if c.get("is_held") and c.get("effective_stop"):
+                if c.get("hard_stop_hit"):
+                    reasons = f"{reasons} | [硬止损已触达:{c['effective_stop']:.3f}]"
+                elif c.get("stop_gap_pct") is not None:
+                    reasons = f"{reasons} | [未破硬止损:{c['effective_stop']:.3f},还差{c['stop_gap_pct']:+.2f}%]"
             lines.append(
                 f"|{status}|{q['symbol']}|{q['name']}|{q['category']}|{rule}|{q['price']:.3f}|"
                 f"{q['pct_chg']:+.2f}|{alpha}|{s10}|{vr}|{ma_s}|{trend_s}|{rsi}|{atr}|{p20}|{prem}|{reasons}|"

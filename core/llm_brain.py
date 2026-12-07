@@ -392,6 +392,8 @@ class LLMBrain:
                     "action": action,
                     "position_tier": raw_tier if action in {"BUY", "ADD"} else "",
                     "hard_stop_hit": hard_stop_hit,
+                    "effective_stop": c.get("effective_stop"),
+                    "stop_gap_pct": c.get("stop_gap_pct"),
                     "ref_price": live_price,
                     "suggested_qty": qty,
                     "stop_loss": sl if sl else (pos.get("stop_loss") if pos else None),
@@ -415,7 +417,7 @@ class LLMBrain:
         estimate_commission_fn: Any,
         err_msg: str,
     ) -> Dict[str, Any]:
-        """当 DeepSeek 未配置或临时超时时的确定性降级战报，确保紧急止损/异动告警不中断。"""
+        """当 DeepSeek 未配置或临时超时时的确定性降级战报：仅真破硬止损才发卖出军令，其余只提醒绝不盲卖。"""
         raw_recs: List[Dict[str, Any]] = []
         positions = portfolio_state.get("positions", {})
         for c in candidates:
@@ -424,26 +426,31 @@ class LLMBrain:
             pos = positions.get(sym)
             is_held = bool(pos and int(pos.get("total_qty", 0)) > 0)
             action = "HOLD" if is_held else "WATCH"
-            if is_held and c.get("urgent"):
+            # 安全铁律：AI 超时降级时，严禁因大盘下跌/普通告警盲目清仓；仅真实跌破硬止损/移动保本线才发 SELL
+            if is_held and c.get("hard_stop_hit"):
                 action = "SELL"
+            reason_base = "、".join(c.get("reasons", [])) or "定时巡检汇总"
+            if is_held and action == "HOLD" and c.get("urgent"):
+                reason_base = f"{reason_base}（⚠️AI大脑临时超时降级，未破硬止损不盲下卖单，请主人留意盘面）"
             raw_recs.append(
                 {
                     "symbol": sym,
                     "action": action,
                     "suggested_qty": int(pos.get("available_qty", 0)) if (pos and action == "SELL") else 0,
                     "news_impact": "待AI恢复",
-                    "news_analysis": f"DeepSeek 暂不可用({err_msg[:30]})，已切换本地规则告警",
-                    "decision_reason": "、".join(c.get("reasons", [])) or "定时巡检汇总",
+                    "news_analysis": f"DeepSeek 暂不可用({err_msg[:30]})，已切换本地硬风控降级",
+                    "decision_reason": reason_base,
                 }
             )
         validated = self._validate_and_normalize_recommendations(
             raw_recs, candidates, portfolio_state, valuation, estimate_commission_fn
         )
         return {
-            "market_mood": "本地规则降级监控模式（请检查 DEEPSEEK_API_KEY 或网络）",
+            "market_mood": f"⚠️ AI 大脑临时超时({err_msg[:26]})，本地硬风控降级模式（仅真破硬止损才发卖单）",
             "news_summary": f"DeepSeek 调用异常降级: {err_msg[:50]}",
             "recommendations": validated,
-            "meow_diary": "虽然大脑暂时掉线，但本地硬风控哨兵依然帮你守住止盈止损线喵~",
+            "deliberation_overall": f"⚠️ AI 大脑临时超时({err_msg[:24]})，已切换本地硬风控降级：仅真破硬止损放行，不盲目清仓",
+            "meow_diary": "大脑临时掉线了一秒，本喵绝不瞎指挥，只有真破硬止损才拉警报喵~",
             "fallback": True,
         }
 
@@ -475,7 +482,12 @@ class LLMBrain:
         proposed_lines: List[str] = []
         for r in actionable:
             tier_s = f" [{r['position_tier']}]" if r.get("position_tier") else ""
-            hard_s = " [⚠️硬止损已触达，铁律放行]" if r.get("hard_stop_hit") else ""
+            if r.get("hard_stop_hit"):
+                hard_s = " [⚠️硬止损已触达，铁律放行]"
+            elif r.get("effective_stop") and r.get("stop_gap_pct") is not None:
+                hard_s = f" [未破硬止损: 止损{float(r['effective_stop']):.3f}, 现价还高于止损{float(r['stop_gap_pct']):+.2f}%, 严禁误称已破止损]"
+            else:
+                hard_s = ""
             proposed_lines.append(
                 f"- {r['name']}({r['symbol']}) | {r['holding_status']} | {r['t_rule']} | 拟执行: {r['action']}{tier_s}{hard_s} "
                 f"{r['suggested_qty']}份 @ {r['ref_price']:.3f} (止损 {r.get('stop_loss')} / 止盈 {r.get('take_profit')})\n"
@@ -923,38 +935,93 @@ class LLMBrain:
             }
 
     # ------------------------------------------------------------------
-    # 飞书自然语言报单解析兜底
+    # 飞书 AI 统一指令解析与安全写账路由（支持多笔买卖/清仓/军令复命/改止损/整账本同步/记忆备忘）
     # ------------------------------------------------------------------
-    def parse_natural_trade_message(self, user_text: str) -> Optional[Dict[str, Any]]:
-        """当用户用自然语言在飞书汇报单笔买卖或整账本多持仓同步时，用 DeepSeek 提取结构化指令。"""
+    def route_user_instruction(
+        self,
+        user_text: str,
+        portfolio_state: Dict[str, Any],
+        pending_orders_context: str = "",
+        live_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+        chat_history: Optional[List[Dict[str, str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """将用户自然语言交由 AI 结合真实持仓与待执行军令做结构化意图解析；AI 只输出动作数组，由代码硬校验写账本。"""
         if not self.api_key:
             return None
+        live_quotes = live_quotes or {}
+        positions = portfolio_state.get("positions", {})
+        pos_lines: List[str] = []
+        for sym, pos in positions.items():
+            lp = live_quotes.get(sym, {}).get("price")
+            lp_s = f" 现价{float(lp):.3f}" if lp else ""
+            pos_lines.append(
+                f"- {sym} {pos.get('name', sym)}: 总{pos.get('total_qty', 0)}份(可卖{pos.get('available_qty', 0)}/冻结{pos.get('locked_qty', 0)}), "
+                f"成本{float(pos.get('avg_cost', 0)):.3f}, 止损{pos.get('stop_loss')}, 止盈{pos.get('take_profit')}{lp_s}"
+            )
+        held_block = "\n".join(pos_lines) if pos_lines else "（当前空仓）"
+        cash_val = float(portfolio_state.get("cash_available", 0.0))
         pool_brief = ", ".join(f"{x['symbol']}:{x['name']}" for x in self.etf_pool)
+        hist_lines = []
+        for turn in (chat_history or [])[-4:]:
+            role = "主人" if turn.get("role") == "user" else "本喵"
+            hist_lines.append(f"{role}: {str(turn.get('content', ''))[:120]}")
+        hist_block = "\n".join(hist_lines) if hist_lines else "（无）"
+
         prompt = (
-            "请从用户发来的飞书消息中提取账本/交易结构化指令，只输出合法 JSON：\n"
-            "1) 若用户是在同步/更新/校准整个账本或多个持仓（例如列出总资产、可用资金和 1~N 只现有持仓及份数/市值/成本），输出：\n"
-            '{"intent": "SYNC_PORTFOLIO", "cash": 浮点可用资金或null, "replace_all": true, '
-            '"positions": [{"symbol": "6位代码", "quantity": 整数份数, "avg_cost": 浮点单价或null, "market_value": 浮点市值或null, "bought_today": false, "stop_loss": null, "take_profit": null}]}\n'
-            "2) 若用户是在汇报单笔买入/卖出/改止损止盈/仅改现金，输出：\n"
-            '{"intent": "BUY|SELL|SL_TP|CASH|NOTE|UNKNOWN", "symbol": "6位代码或空", '
-            '"quantity": 整数份数或0, "price": 浮点单价或0, "stop_loss": 浮点或null, "take_profit": 浮点或null, "buy_thesis": "买入理由或空字符串", "cash": 浮点或null}\n'
-            "注意：若用户只给了市值没给成本价，请把市值填进 market_value、avg_cost 填 null，不要自己瞎编成本价；"
-            "若用户说「更新一下/账本不对/同步持仓/目前持有...」，优先识别为 SYNC_PORTFOLIO。\n"
-            f"自选 ETF 列表：{pool_brief}\n"
-            f"用户消息：{user_text}"
+            "你是火箭喵喵的【AI 指令路由与账本解析器】。请结合主人当前真实持仓、待执行军令和对话上下文，判断主人这条消息是：\n"
+            "- `EXECUTE_ACTIONS`：明确汇报已发生的实盘成交、军令复命、批量买卖/清仓、同步整个账本、改止损止盈、校准现金、取消/不执行军令、撤回上笔、或要求长期记住某条操盘纪律；\n"
+            "- `NEED_CLARIFICATION`：主人明显是在汇报成交/修改账本，但缺少关键字段（例如没给成交价且没有 10 分钟内有效军令可引用、或试图复命已超时作废的军令、或标的歧义无法确定）；\n"
+            "- `CHAT_ONLY`：纯咨询、提问、假设讨论（如「现在能买吗」「如果 0.65 卖了亏多少」「为什么看空通信」），严禁产出任何写账本动作！\n\n"
+            "【绝对安全铁律】\n"
+            "1. 任何提问句、假设句、商量句（包含「吗/要不要/能不能/如果/怎么看/值得吗/帮我算」等），必须输出 `mode: \"CHAT_ONLY\"` 且 `actions: []`！\n"
+            "2. 多笔成交（如「通信ETF和科创ETF均已卖出，前者卖出成本0.65，后者1.330」）必须拆成多条动作放进 `actions` 数组！\n"
+            "3. 简称消歧必须优先匹配【当前真实持仓】和【待执行军令】（例如持仓有 588230 科创200ETF华泰，说「科创ETF」必指 588230，绝不能选未持仓的 589160）！\n"
+            "4. 若主人说「均已卖出/都卖了/全卖/清仓」未写份数，自动按该标的当前 `available_qty` 填写 `quantity` 并设 `sell_all: true`；口语里的「卖出成本 0.65」指的就是卖出成交价 `price: 0.65`！\n"
+            "5. 若某条待执行军令已标注 `[已超时作废]`，严禁输出 `ACK_PENDING`！若主人只说「已执行」但军令已作废，输出 `NEED_CLARIFICATION` 提醒军令已超 10 分钟自动作废，请直接报标的和成交价；若主人已明确给出了具体标的和成交价（如「通信0.65卖了」），可直接输出 `SELL` 动作入账！\n"
+            "6. 口头买卖若缺成交价且没有 10 分钟内有效军令可对应，严禁瞎编价格，必须输出 `NEED_CLARIFICATION` 在 `clarify_question` 里温和反问成交价！\n\n"
+            "【合法 JSON 输出格式（只输出 JSON，不要 Markdown 代码块）】\n"
+            "{\n"
+            '  "mode": "EXECUTE_ACTIONS | NEED_CLARIFICATION | CHAT_ONLY",\n'
+            '  "actions": [\n'
+            '    // 支持的动作类型（可组合多条）：\n'
+            '    // 1) 复命10分钟内有效军令: {"type": "ACK_PENDING", "index": 1, "symbol": "159695", "price": 0.652或null}\n'
+            '    // 2) 取消/不执行军令: {"type": "CANCEL_PENDING", "index": 1或null(null表示全部取消), "symbol": "可选6位代码"}\n'
+            '    // 3) 买入: {"type": "BUY", "symbol": "6位代码", "quantity": 100, "price": 1.015, "stop_loss": null, "take_profit": null, "buy_thesis": ""}\n'
+            '    // 4) 卖出/清仓: {"type": "SELL", "symbol": "6位代码", "quantity": 100, "price": 0.65, "sell_all": true}\n'
+            '    // 5) 整账本同步: {"type": "SYNC_PORTFOLIO", "cash": 618.9或null, "replace_all": true, "positions": [{"symbol": "6位代码", "quantity": 100, "avg_cost": null, "market_value": 137.2, "bought_today": false}]}\n'
+            '    // 6) 改现金: {"type": "SET_CASH", "cash": 800.0}\n'
+            '    // 7) 改止损止盈: {"type": "UPDATE_SL_TP", "symbol": "6位代码", "stop_loss": 1.18或null, "take_profit": 1.35或null}\n'
+            '    // 8) 撤回上笔: {"type": "UNDO"}\n'
+            '    // 9) 写入长期操盘记忆/纪律: {"type": "ADD_NOTE", "note": "简洁提炼的主人要求/纪律"}\n'
+            "  ],\n"
+            '  "clarify_question": "当 mode=NEED_CLARIFICATION 时用猫娘口吻礼貌追问缺失信息，否则留空字符串",\n'
+            '  "brief_ack_note": "当 mode=EXECUTE_ACTIONS 时一句简短确认语（可留空）"\n'
+            "}\n\n"
+            f"【当前账本】可用现金: {cash_val:.2f} 元\n{held_block}\n\n"
+            f"【近期军令状态（10分钟内有效，超时自动作废）】\n{pending_orders_context or '（暂无军令）'}\n\n"
+            f"【最近对话上下文】\n{hist_block}\n\n"
+            f"【自选 ETF 池】{pool_brief}\n\n"
+            f"【主人最新消息】{user_text}"
         )
         try:
-            return self._call_deepseek_json(
-                system_role="你是精准的交易与账本同步指令解析器，只输出合法 JSON。",
+            res = self._call_deepseek_json(
+                system_role="你是极度精准且严谨的交易指令路由器，宁缺毋滥绝不误写账本，必须只输出合法 JSON 对象。",
                 prompt=prompt,
                 max_tokens=2048,
             )
+            if isinstance(res, dict):
+                return res
+            return None
         except Exception as exc:
-            logger.warning("DeepSeek 自然语言报单解析失败: %s", exc)
+            logger.warning("AI 统一指令路由解析失败: %s", exc)
             return None
 
+    def parse_natural_trade_message(self, user_text: str) -> Optional[Dict[str, Any]]:
+        """兼容旧调用：转发到简化解析（优先用 route_user_instruction）。"""
+        return self.route_user_instruction(user_text=user_text, portfolio_state={"positions": {}, "cash_available": 0.0})
+
     # ------------------------------------------------------------------
-    # 飞书实时双向 AI 自由对话（带实时大盘、持仓、K 线与上轮战报上下文）
+    # 飞书实时双向 AI 自由对话（带实时大盘、持仓、待执行军令、K 线与上轮战报上下文）
     # ------------------------------------------------------------------
     def chat_with_user(
         self,
@@ -970,6 +1037,7 @@ class LLMBrain:
         fresh_news_markdown: str = "",
         intraday_plan: str = "",
         market_time_status: str = "",
+        pending_orders_summary: str = "",
     ) -> str:
         from openai import OpenAI
 
@@ -977,17 +1045,18 @@ class LLMBrain:
             return "😿 本喵的大模型密钥还没配置好，暂时只能帮你记账和查持仓喵~"
 
         system_prompt = (
-            "你是火箭喵喵（Rocket-Meow），主人专属的 A 股场内 ETF 实时操盘助手与风控猫娘（自称「本喵」，称呼用户为「主人」）。\n"
+            "你是火箭喵喵（Rocket-Meow v4.1），把账户资金当成自己真金白银的独立 A 股场内 ETF 波段基金经理（自称「本喵」，称呼用户为「主人」或「执行官」）。\n"
             "原则：\n"
-            "1. 严格以【当前时间与各市场开休市状态】为准！严禁自行臆测当前时间或误报美股/A股开休市状态；当 A 股休市而美股开盘时，若主人问美股/外盘，优先直接播报下方【实时全球外盘/美股/港股/大宗】里的纳斯达克、标普500、道琼斯、纳指期货、黄金、原油等真实报价，再联动点评对明天 A 股跨境 ETF 的影响；\n"
-            "2. 结合实时大盘、外盘联动、主人真实持仓、提到的 ETF 盘口与近7日K线、当日快讯与长期备忘录深度思考后直接回答；\n"
-            "3. 回答干脆有深度（常规 180~320 字），给出明确可执行判断（支撑/压力位、要不要追、挂什么低吸价、继续拿着还是减仓），严守 T+0/T+1 制度、100 份整数倍、单笔 <= 50% 和「每周约 5 次低频波段（不设硬锁、宁缺毋滥）」纪律；\n"
-            "4. 保持鲜活可爱的火箭喵喵口吻（自然带「喵~」），绝不编造不存在的行情数据；\n"
-            "5. 【铁律】你当前处于只读问答模式，没有修改本地账本的权限！严禁口头假装「已帮你更新账本/已记住持仓」；若主人发来修改持仓或更新现金的指令却落入了问答模式，必须明确告知尚未入库，并请主人发「同步账本 可用资金xxx 持仓...」或 `买了 代码 份数 价格`。\n\n"
+            "1. 严格以【当前时间与各市场开休市状态】为准！严禁自行臆测当前时间或误报美股/A股开休市状态；当 A 股休市而美股开盘时，若主人问美股/外盘，优先直接播报下方【实时全球外盘/美股/港股/大宗】里的真实报价；\n"
+            "2. 结合实时大盘、外盘联动、主人真实持仓、待执行军令状态、提到的 ETF 盘口与近7日K线、当日快讯与长期备忘录深度思考后直接回答；\n"
+            "3. 严守 v4.1 独立主权操盘纪律：T+0/T+1 严格隔离、100 份整数倍、A/B/C 三档仓位（最高 50%）、**绝不给亏损持仓摊平补仓（只加赢家不救输家）**、军令 10 分钟内有效超时自动作废；\n"
+            "4. 回答干脆有深度（常规 150~280 字），直接给明确可执行判断，保持鲜活可爱的火箭喵喵口吻（自然带「喵~」），绝不编造不存在的行情数据或把卖单猜成买单；\n"
+            "5. 【铁律】你当前处于盘面问答环节，本轮未执行任何账本修改！严禁口头假装「已帮你记账/已更新持仓」；若主人意在补记成交但信息不全（比如漏了成交价或军令已超 10 分钟作废），请明确告知还没入库，并提示直接回复「标的名称+买卖方向+成交价」即可自动记账。\n\n"
             f"【当前时间与各市场开休市状态】\n{market_time_status or '（未提供时间状态）'}\n\n"
             f"【A股大盘与两市广度】\n{indices_markdown}\n\n"
             f"【实时全球外盘/美股/港股/黄金/原油/离岸人民币】\n{global_markdown or '（暂无）'}\n\n"
             f"【主人真实账本】\n{portfolio_summary}\n\n"
+            f"【待执行军令状态（10分钟内有效，超时自动作废）】\n{pending_orders_summary or '（当前无待执行军令）'}\n\n"
             f"【本周操作节奏】本周已实盘成交 {quota_stats.get('executed_this_week', quota_stats.get('used', 0))} 笔（参考节奏约 {quota_stats.get('weekly_target', 5)} 笔/周，特殊情况除外）\n\n"
             f"【相关 ETF 实时 K 线与盘口】\n{mentioned_kline_details or '（未点名具体标的）'}\n\n"
             f"【今日最新相关快讯】\n{fresh_news_markdown or '（暂无新增相关快讯）'}\n\n"
