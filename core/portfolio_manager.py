@@ -49,8 +49,10 @@ class PortfolioManager:
         self.max_daily_trades: int = int(risk_cfg.get("max_daily_trades", 5))
         self.weekly_trade_target: int = int(risk_cfg.get("weekly_trade_target", 5))
         mon_cfg = config.get("monitor", {})
-        self.trailing_activate_pct: float = float(mon_cfg.get("trailing_stop_activate_pct", 6.0))
+        self.trailing_breakeven_pct: float = float(mon_cfg.get("trailing_breakeven_activate_pct", 5.0))
+        self.trailing_activate_pct: float = float(mon_cfg.get("trailing_stop_activate_pct", 8.0))
         self.trailing_pullback_pct: float = float(mon_cfg.get("trailing_stop_pullback_pct", 3.0))
+        self.trailing_atr_mult: float = float(mon_cfg.get("trailing_atr_multiplier", 1.6))
 
         self.etf_pool: List[Dict[str, Any]] = config.get("etf_pool", [])
         self.etf_meta: Dict[str, Dict[str, Any]] = {
@@ -287,9 +289,9 @@ class PortfolioManager:
             else:
                 self.state["cash_available"] = round(cash - total_cost, 2)
 
-            # 若用户未手填止损/止盈，给一套默认安全守护线（-4% 止损 / +8% 止盈）方便 2 分钟自动盯盘
-            default_sl = round(price * 0.96, 3)
-            default_tp = round(price * 1.08, 3)
+            # 若用户未手填止损/参考目标，给一套宽幅抗洗盘守护线（-8% 止损 / +14% 参考目标，配合阶梯保本与吊灯止损）
+            default_sl = round(price * 0.92, 3)
+            default_tp = round(price * 1.14, 3)
             eff_sl = round(float(stop_loss), 3) if (stop_loss and float(stop_loss) > 0) else None
             eff_tp = round(float(take_profit), 3) if (take_profit and float(take_profit) > 0) else None
 
@@ -298,6 +300,8 @@ class PortfolioManager:
             if existing:
                 old_qty = int(existing["total_qty"])
                 old_cost = float(existing["avg_cost"])
+                if price < old_cost * 0.985:
+                    existing["dip_add_count"] = int(existing.get("dip_add_count", 0)) + 1
                 new_qty = old_qty + quantity
                 new_avg = ((old_qty * old_cost) + total_cost) / new_qty
                 existing["total_qty"] = new_qty
@@ -335,7 +339,8 @@ class PortfolioManager:
                     "stop_loss": eff_sl if eff_sl is not None else default_sl,
                     "take_profit": eff_tp if eff_tp is not None else default_tp,
                     "buy_thesis": buy_thesis.strip()[:100] if buy_thesis else "",
-                    "invalidation_rule": invalidation_rule or "默认风控线(-4%止损/+8%止盈，浮盈+6%自动开启移动保本)",
+                    "invalidation_rule": invalidation_rule or "宽幅抗洗盘守护线(-8%默认止损/+14%参考目标，浮盈+5%保本/+8%吊灯锁利)",
+                    "dip_add_count": 0,
                     "first_buy_date": datetime.now().strftime("%Y-%m-%d"),
                     "last_buy_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -545,8 +550,8 @@ class PortfolioManager:
 
                 sl_in = raw_item.get("stop_loss")
                 tp_in = raw_item.get("take_profit")
-                eff_sl = round(float(sl_in), 3) if (sl_in and float(sl_in) > 0) else (prev.get("stop_loss") or round(avg_cost * 0.96, 3))
-                eff_tp = round(float(tp_in), 3) if (tp_in and float(tp_in) > 0) else (prev.get("take_profit") or round(avg_cost * 1.08, 3))
+                eff_sl = round(float(sl_in), 3) if (sl_in and float(sl_in) > 0) else (prev.get("stop_loss") or round(avg_cost * 0.92, 3))
+                eff_tp = round(float(tp_in), 3) if (tp_in and float(tp_in) > 0) else (prev.get("take_profit") or round(avg_cost * 1.14, 3))
                 thesis = str(raw_item.get("buy_thesis") or prev.get("buy_thesis") or "").strip()[:100]
 
                 new_positions[sym] = {
@@ -561,7 +566,8 @@ class PortfolioManager:
                     "stop_loss": eff_sl,
                     "take_profit": eff_tp,
                     "buy_thesis": thesis,
-                    "invalidation_rule": prev.get("invalidation_rule") or "默认风控线(-4%止损/+8%止盈，浮盈+6%自动开启移动保本)",
+                    "invalidation_rule": prev.get("invalidation_rule") or "宽幅抗洗盘守护线(-8%默认止损/+14%参考目标，浮盈+5%保本/+8%吊灯锁利)",
+                    "dip_add_count": int(prev.get("dip_add_count", 0)),
                     "first_buy_date": prev.get("first_buy_date") or now_date,
                     "last_buy_time": now_ts,
                 }
@@ -599,10 +605,11 @@ class PortfolioManager:
     # 移动止盈 / 保本回撤保护：自动刷新持仓期间最高价并上移保护线
     # ------------------------------------------------------------------
     def update_position_peaks(self, quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> List[str]:
-        """每 2 分钟巡检调用：刷新已持仓最高价，浮盈达 +6% 后自动激活/上移移动止盈保本线。"""
+        """每 2 分钟巡检调用：修复首日假高点 Bug，采用阶梯保本(+5%) + ATR 吊灯移动止损(+8%)。"""
         quotes = quotes or {}
         events: List[str] = []
         changed = False
+        today_str = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
             for sym, pos in self.state.get("positions", {}).items():
                 if int(pos.get("total_qty", 0)) <= 0:
@@ -610,7 +617,13 @@ class PortfolioManager:
                 q = quotes.get(sym)
                 if not q or not q.get("price"):
                     continue
-                live_high = max(float(q["price"]), float(q.get("high") or q["price"]))
+                live_p = float(q["price"])
+                # 修复首日假高点 Bug：买入当日严禁使用含买入前行情的全天 high，仅用实时成交价刷新峰值
+                buy_day = str(pos.get("last_buy_time") or pos.get("first_buy_date") or "")[:10]
+                if buy_day == today_str:
+                    live_high = live_p
+                else:
+                    live_high = max(live_p, float(q.get("high") or live_p))
                 avg_cost = float(pos.get("avg_cost", 0.0))
                 if avg_cost <= 0:
                     continue
@@ -621,16 +634,26 @@ class PortfolioManager:
 
                 peak = float(pos.get("peak_price") or avg_cost)
                 peak_gain_pct = (peak - avg_cost) / avg_cost * 100.0
-                if peak_gain_pct >= self.trailing_activate_pct:
+                if peak_gain_pct >= self.trailing_breakeven_pct:
                     breakeven_floor = avg_cost * 1.005
-                    pullback_line = peak * (1.0 - self.trailing_pullback_pct / 100.0)
-                    new_trailing = round(max(breakeven_floor, pullback_line), 3)
+                    if peak_gain_pct >= self.trailing_activate_pct:
+                        atr_pct = q.get("atr14_pct")
+                        if atr_pct is not None and float(atr_pct) > 0:
+                            pb_frac = min(0.075, max(0.025, float(atr_pct) / 100.0 * self.trailing_atr_mult))
+                        else:
+                            pb_frac = self.trailing_pullback_pct / 100.0
+                        chandelier_line = peak * (1.0 - pb_frac)
+                        new_trailing = round(max(avg_cost * 1.03, chandelier_line), 3)
+                        stage_tag = "ATR吊灯锁利"
+                    else:
+                        new_trailing = round(breakeven_floor, 3)
+                        stage_tag = "阶梯保本"
                     old_trailing = float(pos.get("trailing_stop") or 0.0)
                     if new_trailing > old_trailing + 1e-4:
                         pos["trailing_stop"] = new_trailing
                         changed = True
                         events.append(
-                            f"{pos.get('name', sym)}({sym}) 最高浮盈 {peak_gain_pct:+.1f}%，移动止盈/保本线上移至 {new_trailing:.3f}"
+                            f"{pos.get('name', sym)}({sym}) 最高浮盈 {peak_gain_pct:+.1f}%，{stage_tag}线上移至 {new_trailing:.3f}"
                         )
             if changed:
                 self._save_state()
@@ -659,11 +682,11 @@ class PortfolioManager:
                 locked = int(pos.get("locked_qty", 0))
                 t_note = "T+0可立即卖" if is_t0 else (f"T+1可卖{avail}份" if avail > 0 else f"T+1今日冻结{locked}份不可卖")
                 if sl and lp <= float(sl):
-                    triggers.append(f"⚠️ [触及止损] {name}({sym}) 现价 {lp:.3f} <= 止损 {float(sl):.3f} ({t_note})")
+                    triggers.append(f"⚠️ [触及止损线] {name}({sym}) 现价 {lp:.3f} <= 止损 {float(sl):.3f} ({t_note})")
                 elif ts and lp <= float(ts):
-                    triggers.append(f"🛡️ [触及移动止盈/保本线] {name}({sym}) 现价 {lp:.3f} <= 保护线 {float(ts):.3f} ({t_note})")
+                    triggers.append(f"🛡️ [触及移动保本/吊灯线] {name}({sym}) 现价 {lp:.3f} <= 保护线 {float(ts):.3f} ({t_note})")
                 elif tp and lp >= float(tp):
-                    triggers.append(f"🎯 [触及止盈] {name}({sym}) 现价 {lp:.3f} >= 止盈 {float(tp):.3f} ({t_note})")
+                    triggers.append(f"🎯 [达到参考目标位] {name}({sym}) 现价 {lp:.3f} >= 目标 {float(tp):.3f} (可继续移动止盈追踪, {t_note})")
         return triggers
 
     def get_valuation(self, quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:

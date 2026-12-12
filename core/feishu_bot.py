@@ -351,6 +351,7 @@ class FeishuBot:
         unlocked_info: str = "",
         overnight_global_markets: str = "",
         active_traps_summary: str = "",
+        quant_summary: str = "",
     ) -> bool:
         """发送【🚀🐾 火箭喵喵·盘前隔夜情报早报】交互卡片。"""
         from datetime import datetime
@@ -360,6 +361,8 @@ class FeishuBot:
         total_scanned = overnight_bundle.get("total_scanned", 0)
 
         lines: List[str] = []
+        if quant_summary:
+            lines.append(f"**🧭 量化状态机**: {quant_summary}")
         if overnight_global_markets:
             lines.append(f"**🌍 隔夜全球核心资产**: {overnight_global_markets.lstrip('- ')}")
         lines.extend(
@@ -486,15 +489,23 @@ class FeishuBot:
                 sym = str(r["symbol"]).zfill(6)
                 act = str(r["action"]).upper()
                 is_buy_act = act in {"BUY", "ADD"}
-                ref_p = float(quotes.get(sym, {}).get("price") or r.get("ref_price") or 0.0)
-                limit_p = round(ref_p + slip_tick, 3) if is_buy_act else round(max(0.001, ref_p - slip_tick), 3)
+                q_live = quotes.get(sym, {})
+                ref_p = float(q_live.get("price") or r.get("ref_price") or 0.0)
+                # 低价 ETF (<1.000) 锚定盘口对手价防白送 0.15%~0.2% 滑点
+                if ref_p < 1.0:
+                    opp_p = float(q_live.get("ask1") or ref_p) if is_buy_act else float(q_live.get("bid1") or ref_p)
+                    limit_p = round(opp_p if opp_p > 0 else ref_p, 3)
+                    slip_label = "盘口对手价"
+                else:
+                    limit_p = round(ref_p + slip_tick, 3) if is_buy_act else round(max(0.001, ref_p - slip_tick), 3)
+                    slip_label = "微让1跳"
                 qty = int(r.get("suggested_qty", 0))
                 act_badge = "🟢 买入" if act == "BUY" else ("🟢 盈利加仓" if act == "ADD" else ("🔴 卖出" if act == "SELL" else "🟠 减仓"))
                 t_rule = r.get("t_rule", "T+1")
                 tier_s = f" `{tier_labels[r['position_tier']]}`" if r.get("position_tier") in tier_labels else ""
                 sl = r.get("stop_loss")
                 tp = r.get("take_profit")
-                sltp_s = f" | 止损 `{float(sl):.3f}` / 止盈 `{float(tp):.3f}`" if (is_buy_act and sl and tp) else ""
+                sltp_s = f" | 止损 `{float(sl):.3f}` / 参考目标 `{float(tp):.3f}`" if (is_buy_act and sl and tp) else ""
                 hard_s = " `⚠️硬止损铁律`" if r.get("hard_stop_hit") else ""
                 delib_s = str(r.get("deliberation_summary") or r.get("decision_reason") or "").strip()
                 if not is_digest and len(delib_s) > 95:
@@ -502,7 +513,7 @@ class FeishuBot:
                 idx_tag = f"#{idx_i} " if len(actionable) > 1 else ""
                 lines.append("")
                 lines.append(f"**{idx_tag}{act_badge} {r['name']} (`{sym}`)** [{t_rule}]{tier_s}{hard_s}")
-                lines.append(f"- 委托价：**`{limit_p:.3f}`** 元（现价 `{ref_p:.3f}` 微让1跳） × 数量：**`{qty}`** 份{sltp_s}")
+                lines.append(f"- 委托价：**`{limit_p:.3f}`** 元（现价 `{ref_p:.3f}` {slip_label}） × 数量：**`{qty}`** 份{sltp_s}")
                 if delib_s:
                     lines.append(f"- 🧠 **依据**：{delib_s}")
             lines.append("")
@@ -556,6 +567,14 @@ class FeishuBot:
             )
             lines.append(f"**🛡️ 本喵已自动为你上移止损锁利**：{adj_s}")
 
+        regime = snapshot.get("market_regime") or {}
+        if regime:
+            r_rsrs = f"{regime['hs300_rsrs']:+.2f}" if regime.get("hs300_rsrs") is not None else "N/A"
+            top3_list = snapshot.get("momentum_ranking") or []
+            top3_s = "、".join(f"#{x['rank']}{x['name']}" for x in top3_list[:3]) if top3_list else "-"
+            lines.append(
+                f"**🧭 量化状态机**: `{regime.get('label', '-')}` (RSRS=`{r_rsrs}` | 仓位帽`{int(float(regime.get('max_portfolio_ratio', 0.6))*100)}%`) | **动量Top3**: {top3_s}"
+            )
         lines.extend(
             [
                 f"**📊 A 股大盘**: {snapshot.get('indices_markdown', '-').lstrip('- ')}",

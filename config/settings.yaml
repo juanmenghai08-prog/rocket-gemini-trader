@@ -1,5 +1,5 @@
 # ==============================================================================
-# Project Rocket-Meow v4.1 — 独立主权基金经理 · 飞书 AI 双向记账 + 2分钟实时 ETF 盯盘
+# Project Rocket-Meow v5.1 — 量化核心 + 低买高卖 + LLM 排雷 · 飞书 AI 双向记账 + 2分钟实时 ETF 盯盘
 # (纯信号监控与辅助决策版，不自动下单；所有交易由你在券商 App 手动执行后通过飞书一键复命同步)
 # ==============================================================================
 
@@ -49,8 +49,17 @@ risk_control:
   tier_c_probe_ratio: 0.25           # C级侦察试探仓上限（占总资产 25%）
   tier_b_standard_ratio: 0.40        # B级标准波段仓上限（占总资产 40%）
   tier_a_sniper_ratio: 0.50          # A级重仓大笔狙击上限（占总资产 50%）
-  forbid_averaging_down: true        # 铁律：只加赢家，绝不给亏损持仓盲目摊平补仓
-  atr_stop_loss_multiplier: 1.5      # 按品种 ATR(14) 动态定止损倍数（下限 2.5%，上限 6.0%）
+  forbid_averaging_down: false       # 允许计划内结构低吸补仓（严禁破位无脑摊平，见下方硬限制）
+  allow_structured_dip_add: true     # 计划内结构补仓：未破大结构止损且回撤到位时最多补 1 次拉均价
+  max_dip_add_count: 1               # 单只持仓最多允许低吸补仓 1 次
+  dip_add_min_drawdown_pct: -3.5     # 浮亏需至少达 -3.5% 才考虑补仓（防刚跌一点就乱补）
+  dip_add_max_drawdown_pct: -9.0     # 浮亏超过 -9.0% 视为结构受损，禁止再补仓
+  atr_stop_loss_multiplier: 2.0      # 宽幅波动止损（2.0×ATR，留足呼吸空间防震荡扫损）
+  min_stop_loss_pct: 4.0             # 低波 ETF 最小止损幅度（%）
+  max_stop_loss_pct: 11.0            # 高波科技 ETF 止损上限（11%，不再用 6% 误杀高波标的）
+  anti_chase_max_ma5_dev_pct: 3.0    # 防追高铁闸：现价高于 MA5 超过 +3.0% 禁止追买，自动转潜伏线等回踩
+  anti_chase_max_ma20_dev_pct: 7.5   # 防追高铁闸：现价高于 MA20 超过 +7.5% 禁止追买，自动转潜伏线等回踩
+  anti_chase_max_ret5d_atr_mult: 2.0 # 防追高铁闸：近 5 日涨幅超 2.0×ATR 禁止现价追高
   min_cash_buffer: 10.00             # 最低现金缓冲（RMB）
   cross_border_max_premium_pct: 3.0  # 跨境 ETF 溢价率熔断阈值（%）
   fail_closed_on_missing_premium: true  # 跨境 ETF 缺失实时 IOPV 溢价率时禁止建议买入
@@ -69,17 +78,31 @@ monitor:
   # 开盘前 15 分钟冷静观察窗（09:30~09:45 屏蔽观察池普通买点防假动作，仅保已持仓紧急风控）
   opening_calm_window_end: "09:45"
 
-  # 移动止盈 / 保本回撤保护（专为拿 5~6 天波段设计：利润奔跑但不坐过山车）
-  trailing_stop_activate_pct: 6.0    # 持仓最高浮盈达到 +6.0% 后自动激活移动止盈/保本线
-  trailing_stop_pullback_pct: 3.0    # 激活后从最高点回撤 3.0%（且不低于成本+0.5%保本线）触发提醒
+  # 移动止盈 / 阶梯保本 + ATR 吊灯止损（释放主升浪利润，不设死板+8%硬天花板）
+  trailing_breakeven_activate_pct: 5.0   # 买入后最高浮盈 >= +5.0% 抬升至保本线 (成本+0.5%)
+  trailing_stop_activate_pct: 8.0        # 买入后最高浮盈 >= +8.0% 激活 ATR 吊灯动态锁利
+  trailing_stop_pullback_pct: 3.0        # 无 ATR 时兜底回撤比例（%）
+  trailing_atr_multiplier: 1.6           # 吊灯止损倍数：peak × (1 - max(2.5%, 1.6×ATR%))
 
-  # 已持仓标的（高优先级盯盘：结合 ATR 波动率自适应，止损/移动止盈与急变立刻触发）
-  held_pct_alert: 3.0                # 当日涨跌幅上限阈值 ±3.0%（低波品种按 1.35x ATR 自动下调）
-  held_surge_2m_pct: 1.5             # 2 分钟短时急涨/急跌 ≥ 1.5% 触发
-  held_surge_10m_pct: 1.6            # 10 分钟趋势急拉/急跌 ≥ 1.6% 触发
-  held_pnl_profit_alert: 6.0         # 相对持仓成本浮盈 ≥ 6% 触发（未设止盈时兜底）
-  held_pnl_loss_alert: -3.5          # 相对持仓成本浮亏 ≤ -3.5% 触发（未设止损时兜底）
-  held_volume_ratio_alert: 2.0       # 持仓标的 U 型量比 ≥ 2.0 且涨跌 ≥ 1.5% 触发
+  # 两级止损防插针确认机制（区分常规结构止损确认 vs 极端崩盘立即熔断）
+  hard_crash_loss_pct: -9.5              # 极端崩盘熔断线（相对成本 <= -9.5% 或 2.4×ATR，防正常洗盘误杀）
+  hard_crash_atr_multiplier: 2.4         # 极端崩盘 ATR 倍数（高波科技上限 -12.5%）
+  stop_loss_confirm_cycles: 2            # 常规止损需连续 2 个 2 分钟周期跌破（或 14:40 尾盘确认）才强卖
+  eod_stop_confirm_time: "14:40"         # 尾盘止损确认时间点（到达后跌破即确认）
+
+  # 时间止损 / 换仓滞后带宽（把“砍弱换强”落到代码层）
+  time_stop_holding_days: 5              # 持有 >= 5 天且横盘滞涨触发时间止损提示
+  time_stop_flat_band_pct: 1.5           # 浮盈亏在 [-1.5%, +1.5%] 内视为横盘磨叽
+  hysteresis_top_rank: 6                 # 换强目标需进入全池动量排位 Top 6
+  hysteresis_score_gap: 15.0             # 新标的动量分需显著高于旧持仓（>= +15 分）才建议换强
+
+  # 已持仓标的（Hold-Through-Noise 抗洗盘：正常起伏不催卖，高位乖离提示高卖、破结构才止损）
+  held_pct_alert: 4.5                # 当日涨跌幅兜底阈值 ±4.5%（按 1.35×ATR 动态适配，下限 2.5%，上限 6.5%）
+  held_surge_2m_pct: 1.8             # 2 分钟短时急涨/急跌 ≥ 1.8% 触发
+  held_surge_10m_pct: 2.2            # 10 分钟趋势急拉/急跌 ≥ 2.2% 触发
+  held_pnl_profit_alert: 7.0         # 相对持仓成本浮盈 ≥ +7% 触发高卖/锁利评估
+  held_pnl_loss_alert: -6.5          # 相对持仓成本浮亏 ≤ -6.5%（或 -1.5×ATR）才触发持仓预警，正常小亏不催卖
+  held_volume_ratio_alert: 2.2       # 持仓标的 U 型量比 ≥ 2.2 且涨跌 ≥ 2.0% 触发
   market_crash_alert_pct: -1.8       # 沪深300或创业板指盘中大跌 ≤ -1.8% 时主动对已持仓做系统性风控扫描
   held_cooldown_minutes: 30          # 持仓普通异动/大盘风控冷却时间（分钟）
   trigger_sl_tp_cooldown_minutes: 15 # 持仓真实触及止盈/硬止损/移动止盈线的紧急告警冷却（分钟）
@@ -93,8 +116,11 @@ monitor:
   watch_alpha_alert_pct: 2.0         # 核心标的相对沪深300逆势超额走强 ≥ +2.0% 触发
   watch_secondary_alpha_alert_pct: 2.6 # 卫星标的相对沪深300逆势超额 ≥ +2.6% 触发
   watch_volume_ratio_alert: 2.0      # 观察池 U 型量比 ≥ 2.0 且涨跌 ≥ 1.8% 触发
-  watch_rsi_oversold: 30.0           # 核心标的 RSI(14) ≤ 30 超卖关注
-  watch_secondary_rsi_oversold: 26.0 # 卫星标的 RSI(14) ≤ 26 极端超卖才关注
+  watch_rsi_oversold: 34.0           # 核心标的 RSI(14) ≤ 34 超卖低吸关注
+  watch_secondary_rsi_oversold: 30.0 # 卫星标的 RSI(14) ≤ 30 超卖低吸关注
+  watch_rsi6_oversold: 25.0          # 短周期 RSI(6) ≤ 25 灵敏捕捉波段深蹲低吸位
+  watch_pos20d_low_zone: 24.0        # 近 20 日区间位置 ≤ 24%（箱体下沿均值回归低吸区）
+  watch_high_sell_pos20d: 88.0       # 持仓近 20 日区间位置 ≥ 88% 且高乖离时提示高卖止盈窗口
   watch_rsi_overbought: 78.0         # RSI(14) ≥ 78 超买警戒
   watch_cooldown_minutes: 45         # 观察池同标的推送冷却（分钟）
   max_candidates_per_push: 5         # 单次合并推送最多深度分析的 ETF 数量（防刷屏）
@@ -102,6 +128,42 @@ monitor:
   max_daily_alert_pushes: 3          # 每日非紧急盘中异动主动推送上限（持仓止损/移动保本/AI到价狙击豁免）
   silent_review_gate: true           # 静默过审制：盘中非紧急异动经 AI 审慎复核若全员无需动手，则静默记账不弹窗打扰
   quiet_mode_after_unacked_days: 2   # 主人连续 >=2 个完整历史推送日未在飞书互动则发一条告知后进入防轰炸静音
+
+# ------------------------------------------------------------------------------
+# 量化核心参数 v5.1（横截面 OLS斜率×R² 动量排位 + RSRS 大盘状态机 + 风险簇暴露帽）
+# ------------------------------------------------------------------------------
+quant:
+  momentum_window_days: 20               # 动量 OLS 回归窗口（交易日）
+  momentum_top_n: 8                      # 动量主线核心池（Top 8）
+  momentum_min_r2: 0.35                  # 过滤锯齿假趋势的最低 R² 门槛
+  momentum_strong_r2: 0.45               # 主线波段回踩/突破要求的高拟合 R²
+  rsrs_window_n: 18                      # RSRS 高低价回归窗口 N
+  rsrs_norm_window_m: 250                # RSRS 滚动标准化窗口 M（约 1 年交易日）
+  bull_rsrs_threshold: 0.5               # 沪深300 右偏 RSRS > +0.5 且站上 MA20 进入进攻态
+  bear_rsrs_threshold: -0.5              # 沪深300 右偏 RSRS < -0.5 且失守 MA20 进入防御态
+  regime_max_exposure:                   # 程序化大盘状态机硬控总仓位上限
+    BULL: 0.90
+    RANGE: 0.60
+    BEAR: 0.25
+  max_risk_cluster_ratio: 0.60           # 单一宏观风险簇（如泛科技成长）总仓位硬上限（60%）
+  risk_clusters:
+    芯片半导体: "泛科技成长"
+    人工智能: "泛科技成长"
+    机器人: "泛科技成长"
+    通信算力: "泛科技成长"
+    消费电子: "泛科技成长"
+    商业航天: "泛科技成长"
+    传媒游戏: "泛科技成长"
+    新能源: "新能源制造"
+    电力电网: "新能源制造"
+    港股医药: "医药消费"
+    医药创新药: "医药消费"
+    跨境科技: "跨境资源外盘"
+    跨境美股: "跨境资源外盘"
+    跨境能源: "跨境资源外盘"
+    有色黄金: "跨境资源外盘"
+    银行防御: "红利防御"
+    宽基指数: "宽基综合"
 
 # ------------------------------------------------------------------------------
 # 28 只自选场内 ETF 池（已从 41 只自选中排除买不起/非 ETF 标的，严格区分 T+0 与 T+1）
@@ -324,12 +386,31 @@ llm:
   provider: "openai_compatible"
   api_key: "${LLM_API_KEY}"          # 首次启动由配置向导自动写入同目录 .env
   base_url: "${LLM_BASE_URL}"        # 示例: https://api.deepseek.com 或 https://dashscope.aliyuncs.com/compatible-mode/v1
-  model: "${LLM_MODEL}"              # 示例: deepseek-chat / deepseek-v3 / gpt-4o-mini
+  model: "${LLM_MODEL}"              # 示例: deepseek-v4.1-flash-1017 / deepseek-chat / qwen-plus
+  fallback_models:                   # 自动容灾备用模型链（主模型超时/限流/5xx/断连时按顺序秒切；支持 .env 用 LLM_FALLBACK_MODELS 逗号覆盖）
+    - "qwen3.8-flash"
+    - "qwen-plus"
+    - "qwen4-35b-a3b"
+    - "qwen3.8-max"
+  model_cooldown_seconds: 300        # 故障模型熔断冷却时长（秒）：冷却期内直连备用模型免重复超时，到期自动回切探活
+  fast_model: "${LLM_FAST_MODEL}"    # 可选：用于指令路由/闲聊/CRO的更轻量模型，留空则沿用主 model
+  disable_thinking: true             # 显式关闭混合推理模型隐式长思考链（不支持该参数的端点会自动无缝降级）
   temperature: 0.2
-  max_tokens: 4096
-  timeout_seconds: 60
-  max_retries: 3
-  retry_backoff_seconds: 2.0
+  max_tokens: 2048
+  cro_max_tokens: 900
+  chat_max_tokens: 750
+  router_max_tokens: 512
+  connect_timeout_seconds: 6         # TCP/TLS 建连超时（秒）：连接卡死/被拒 6 秒内快速切换备用模型
+  timeout_seconds: 22                # 主模型单次请求超时（秒）：不长时间死等，为主动切换备用模型预留充裕窗口
+  fallback_timeout_seconds: 25       # 备用模型单次请求超时（秒）：切到备用模型后留足完整生成时间
+  total_failover_budget_seconds: 65  # 单轮完整分析（含主->备多次切换）总时间预算（秒），适配 2 分钟盯盘周期不撞锁
+  min_fallback_reserve_seconds: 20   # 为备用模型硬性预留的最少切换与生成时间（秒）
+  cro_total_budget_seconds: 40       # CRO 复核含模型切换总预算（秒）
+  chat_total_budget_seconds: 42      # 飞书自由对话含模型切换总预算（秒）
+  router_total_budget_seconds: 28    # 飞书指令路由含模型切换总预算（秒）
+  switch_pause_seconds: 0.3          # 切换至备用模型前的短暂缓冲（秒），避免瞬时并发连接重置
+  max_retries: 2
+  retry_backoff_seconds: 1.0
 
 # ------------------------------------------------------------------------------
 # 数据抓取与新闻配置

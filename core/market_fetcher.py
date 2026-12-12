@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,6 +33,8 @@ try:
 except ImportError:  # pragma: no cover
     ak = None  # type: ignore[assignment]
 
+from core.quant_engine import QuantEngine
+
 logger = logging.getLogger(__name__)
 
 MAJOR_INDICES: List[Tuple[str, str, str]] = [
@@ -40,6 +43,12 @@ MAJOR_INDICES: List[Tuple[str, str, str]] = [
     ("sz399006", "399006", "创业板指"),
     ("sh000300", "000300", "沪深300"),
     ("sh000688", "000688", "科创50"),
+    ("sh000852", "000852", "中证1000"),
+]
+
+REGIME_INDICES: List[Tuple[str, str, str]] = [
+    ("sh000300", "000300", "沪深300"),
+    ("sz399006", "399006", "创业板指"),
     ("sh000852", "000852", "中证1000"),
 ]
 
@@ -149,8 +158,8 @@ def _news_fingerprint(title: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _calc_rsi14(closes: List[float]) -> Optional[float]:
-    if len(closes) < 15:
+def _calc_rsi(closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
         return None
     gains: List[float] = []
     losses: List[float] = []
@@ -159,15 +168,19 @@ def _calc_rsi14(closes: List[float]) -> Optional[float]:
         gains.append(max(diff, 0.0))
         losses.append(max(-diff, 0.0))
     # Wilder smoothing
-    avg_gain = sum(gains[:14]) / 14.0
-    avg_loss = sum(losses[:14]) / 14.0
-    for i in range(14, len(gains)):
-        avg_gain = (avg_gain * 13.0 + gains[i]) / 14.0
-        avg_loss = (avg_loss * 13.0 + losses[i]) / 14.0
+    avg_gain = sum(gains[:period]) / float(period)
+    avg_loss = sum(losses[:period]) / float(period)
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / float(period)
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / float(period)
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
     return round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+
+def _calc_rsi14(closes: List[float]) -> Optional[float]:
+    return _calc_rsi(closes, 14)
 
 
 class MarketFetcher:
@@ -196,9 +209,12 @@ class MarketFetcher:
         self.hist_cache_path: Path = base_dir / paths_cfg.get("hist_cache_file", "data/hist_cache.json")
         self.seen_news_path: Path = base_dir / paths_cfg.get("seen_news_file", "data/seen_news.json")
         self.intraday_tape_path: Path = base_dir / paths_cfg.get("intraday_tape_file", "data/intraday_tape.json")
+        self.share_history_path: Path = base_dir / paths_cfg.get("share_history_file", "data/etf_shares_history.json")
         self.hist_cache_path.parent.mkdir(parents=True, exist_ok=True)
         self.seen_news_path.parent.mkdir(parents=True, exist_ok=True)
         self.intraday_tape_path.parent.mkdir(parents=True, exist_ok=True)
+        self.share_history_path.parent.mkdir(parents=True, exist_ok=True)
+        self.quant = QuantEngine(config)
 
         self._session = requests.Session()
         self._session.headers.update(
@@ -221,6 +237,14 @@ class MarketFetcher:
         # 全市场涨跌家数（市场广度）缓存（每 120 秒刷新一次）
         self._breadth_cache: Dict[str, Any] = {}
         self._breadth_cache_ts: float = 0.0
+        # ETF 份额变化与主力资金流缓存（每 10 分钟刷新一次，并按日持久化份额序列）
+        self._share_history: Dict[str, Dict[str, float]] = self._load_json(self.share_history_path, {})
+        self._share_flow_cache: Dict[str, Dict[str, Any]] = {}
+        self._share_flow_cache_ts: float = 0.0
+        # 7x24 快讯三源并发缓存（60 秒缓存，避免聊天/盘中连续请求重复阻塞拉全网快讯）
+        self._telegraph_cache: List[Dict[str, Any]] = []
+        self._telegraph_cache_ts: float = 0.0
+        self._telegraph_cache_limit: int = 0
         # 历史 K 线内存缓存
         self._hist_cache: Dict[str, Any] = self._load_json(self.hist_cache_path, {})
         # 已读新闻指纹缓存
@@ -449,8 +473,8 @@ class MarketFetcher:
     # ------------------------------------------------------------------
     # 每日历史 K 线缓存：腾讯前复权日K（主） + AKShare（备）
     # ------------------------------------------------------------------
-    def _fetch_single_history_tencent(self, full_code: str) -> Optional[Dict[str, Any]]:
-        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={full_code},day,,,80,qfq"
+    def _fetch_single_history_tencent(self, full_code: str, limit: int = 80, keep_tail: int = 65) -> Optional[Dict[str, Any]]:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={full_code},day,,,{limit},qfq"
         resp = self._session.get(url, timeout=8)
         resp.raise_for_status()
         body = resp.json()
@@ -499,9 +523,9 @@ class MarketFetcher:
         if len(closes) < 5:
             return None
         return {
-            "closes": closes[-65:],
-            "highs": highs[-65:],
-            "lows": lows[-65:],
+            "closes": closes[-keep_tail:],
+            "highs": highs[-keep_tail:],
+            "lows": lows[-keep_tail:],
             "recent_bars": recent_bars[-8:],
             "high_5d": max(highs[-5:]) if highs else closes[-1],
             "low_5d": min(lows[-5:]) if lows else closes[-1],
@@ -573,28 +597,36 @@ class MarketFetcher:
         }
 
     def refresh_history_cache(self, force: bool = False) -> int:
-        """每日刷新一次 28 只自选 ETF 的历史日线缓存（含 60 日线/MACD/ATR 所需序列）。"""
+        """每日刷新一次 28 只自选 ETF（80日）+ 3 大宽基指数（300日 RSRS/均线）历史日线缓存与 ETF 份额快照。"""
         today_str = datetime.now().strftime("%Y-%m-%d")
         if not force and self._hist_cache.get("date") == today_str:
             existing = self._hist_cache.get("symbols", {})
+            existing_idx = self._hist_cache.get("indices", {})
             has_v2 = sum(
                 1
                 for v in existing.values()
                 if isinstance(v, dict) and v.get("recent_bars") and v.get("highs") and len(v.get("closes", [])) >= 20
             )
-            if has_v2 >= max(1, int(len(self.etf_pool) * 0.8)):
+            has_idx = sum(
+                1
+                for _, isym, _ in REGIME_INDICES
+                if isinstance(existing_idx.get(isym), dict) and len(existing_idx[isym].get("closes", [])) >= 60
+            )
+            if has_v2 >= max(1, int(len(self.etf_pool) * 0.8)) and has_idx >= len(REGIME_INDICES):
                 return len(existing)
 
-        logger.info("开始刷新 %d 只自选 ETF 历史日线缓存...", len(self.etf_pool))
+        logger.info("开始并发刷新 %d 只自选 ETF 与 %d 个宽基指数历史日线缓存...", len(self.etf_pool), len(REGIME_INDICES))
         symbols_data: Dict[str, Any] = dict(self._hist_cache.get("symbols", {}))
+        indices_data: Dict[str, Any] = dict(self._hist_cache.get("indices", {}))
         ok_count = 0
-        for item in self.etf_pool:
+
+        def _fetch_etf_worker(item: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
             sym = str(item["symbol"]).zfill(6)
             ex = self._exchange_prefix(sym, item)
             full_code = f"{ex}{sym}"
             data: Optional[Dict[str, Any]] = None
             try:
-                data = self._fetch_single_history_tencent(full_code)
+                data = self._fetch_single_history_tencent(full_code, limit=80, keep_tail=65)
             except Exception as exc:
                 logger.debug("腾讯 K 线获取失败 %s: %s", full_code, exc)
             if data is None:
@@ -602,15 +634,109 @@ class MarketFetcher:
                     data = self._fetch_single_history_akshare(sym)
                 except Exception as exc:
                     logger.warning("历史 K 线双源均失败 %s: %s", sym, exc)
-            if data is not None:
-                symbols_data[sym] = data
-                ok_count += 1
-            time.sleep(0.05)
+            return sym, data
 
-        self._hist_cache = {"date": today_str, "symbols": symbols_data}
+        def _fetch_idx_worker(spec: Tuple[str, str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+            full_code, isym, iname = spec
+            try:
+                return isym, self._fetch_single_history_tencent(full_code, limit=300, keep_tail=280)
+            except Exception as exc:
+                logger.warning("宽基指数历史 K 线获取失败 %s(%s): %s", iname, full_code, exc)
+                return isym, None
+
+        idx_ok = 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            etf_futs = [pool.submit(_fetch_etf_worker, item) for item in self.etf_pool]
+            idx_futs = [pool.submit(_fetch_idx_worker, spec) for spec in REGIME_INDICES]
+            for fut in as_completed(etf_futs):
+                sym, data = fut.result()
+                if data is not None:
+                    symbols_data[sym] = data
+                    ok_count += 1
+            for fut in as_completed(idx_futs):
+                isym, idata = fut.result()
+                if idata is not None:
+                    indices_data[isym] = idata
+                    idx_ok += 1
+
+        self._hist_cache = {"date": today_str, "symbols": symbols_data, "indices": indices_data}
         self._save_json(self.hist_cache_path, self._hist_cache)
-        logger.info("历史日线缓存刷新完成: %d/%d 只成功", ok_count, len(self.etf_pool))
+        self._fetch_etf_share_flows(force=True)
+        logger.info(
+            "历史日线缓存刷新完成: ETF %d/%d 只成功 | 宽基指数 %d/%d 个成功",
+            ok_count,
+            len(self.etf_pool),
+            idx_ok,
+            len(REGIME_INDICES),
+        )
         return ok_count
+
+    def _fetch_etf_share_flows(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
+        """单批轻量获取 28 只 ETF 最新基金份额与主力资金净流入（10 分钟缓存，按日持久化份额序列算 3/5 日份额变化）。"""
+        now = time.time()
+        if not force and self._share_flow_cache and (now - self._share_flow_cache_ts) < 600:
+            return self._share_flow_cache
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        secids = []
+        for x in self.etf_pool:
+            sym = str(x["symbol"]).zfill(6)
+            mkt = "1" if self._exchange_prefix(sym, x) == "sh" else "0"
+            secids.append(f"{mkt}.{sym}")
+
+        result: Dict[str, Dict[str, Any]] = {}
+        hist_dirty = False
+        try:
+            url = (
+                "https://push2.eastmoney.com/api/qt/ulist.np/get"
+                f"?fltt=2&fields=f12,f38,f62,f184&secids={','.join(secids)}"
+            )
+            resp = self._session.get(url, timeout=6)
+            resp.raise_for_status()
+            diff = resp.json().get("data", {}).get("diff") or []
+            for row in diff:
+                sym = str(row.get("f12", "")).zfill(6)
+                if sym not in self.etf_meta:
+                    continue
+                shares = _safe_float(row.get("f38"))
+                main_inflow = _safe_float(row.get("f62"))
+                main_inflow_pct = _safe_float(row.get("f184"))
+
+                chg_3d: Optional[float] = None
+                chg_5d: Optional[float] = None
+                if shares and shares > 0:
+                    sym_hist = self._share_history.setdefault(sym, {})
+                    if sym_hist.get(today_str) != round(shares, 2):
+                        sym_hist[today_str] = round(shares, 2)
+                        # 只保留最近 15 个交易日快照
+                        if len(sym_hist) > 15:
+                            for old_d in sorted(sym_hist.keys())[:-15]:
+                                sym_hist.pop(old_d, None)
+                        hist_dirty = True
+                    dates_sorted = sorted(sym_hist.keys())
+                    if len(dates_sorted) >= 2:
+                        base3 = sym_hist[dates_sorted[max(0, len(dates_sorted) - 4)]]
+                        base5 = sym_hist[dates_sorted[max(0, len(dates_sorted) - 6)]]
+                        if base3 and base3 > 0:
+                            chg_3d = round((shares - base3) / base3 * 100.0, 2)
+                        if base5 and base5 > 0:
+                            chg_5d = round((shares - base5) / base5 * 100.0, 2)
+
+                result[sym] = {
+                    "shares": shares,
+                    "chg_3d_pct": chg_3d,
+                    "chg_5d_pct": chg_5d,
+                    "main_inflow_wan": round(main_inflow / 10000.0, 1) if main_inflow is not None else None,
+                    "main_inflow_pct": round(main_inflow_pct, 2) if main_inflow_pct is not None else None,
+                }
+            if hist_dirty:
+                self._save_json(self.share_history_path, self._share_history)
+            if result:
+                self._share_flow_cache = result
+                self._share_flow_cache_ts = now
+        except Exception as exc:
+            logger.debug("ETF 份额与主力资金流获取失败（优雅降级）: %s", exc)
+        return self._share_flow_cache
 
     # ------------------------------------------------------------------
     # 跨境 T+0 ETF 实时 IOPV 溢价率（5 分钟缓存）
@@ -712,7 +838,7 @@ class MarketFetcher:
                 logger.error("腾讯与新浪实时行情均失败: %s", fb_exc)
                 missing_sources.append(f"realtime_quotes: MISSING ({fb_exc})")
 
-        # 1. 大盘指数温度计
+        # 1. 大盘指数温度计（含实时高低价供 RSRS 择时使用）
         indices: List[Dict[str, Any]] = []
         for full_code, sym, label in MAJOR_INDICES:
             q = raw_quotes.get(full_code)
@@ -722,6 +848,8 @@ class MarketFetcher:
                         "symbol": sym,
                         "name": label,
                         "price": round(q["price"], 2),
+                        "high": round(q.get("high") or q["price"], 2),
+                        "low": round(q.get("low") or q["price"], 2),
                         "pct_chg": q["pct_chg"],
                         "amplitude_pct": q["amplitude_pct"],
                         "amount_yi": round(q["amount_wan"] / 10000.0, 1),
@@ -730,10 +858,11 @@ class MarketFetcher:
             else:
                 missing_sources.append(f"大盘指数 {label}: MISSING")
 
-        # 2. 跨境溢价率（5 分钟缓存）+ 实时港股/外盘/大宗联动（60 秒缓存）+ 全市场涨跌家数（120 秒缓存）
+        # 2. 跨境溢价率（5 分钟缓存）+ 实时港股/外盘/大宗联动（60 秒缓存）+ 全市场涨跌家数（120 秒缓存）+ ETF 份额资金流（10 分钟缓存）
         premiums = self._fetch_cross_border_premiums() if fetch_premium else {}
         global_markets = self.fetch_overnight_global_markets(intraday_live=True)
         market_breadth = self._fetch_market_breadth()
+        share_flows = self._fetch_etf_share_flows(force=False)
         hs300_pct = next((float(i["pct_chg"]) for i in indices if i.get("symbol") == "000300"), 0.0)
 
         # 3. 28 只自选 ETF 动态指标合成
@@ -771,10 +900,12 @@ class MarketFetcher:
             ma20_dev: Optional[float] = None
             ma60_dev: Optional[float] = None
             ma5_val: Optional[float] = None
+            ma10_val: Optional[float] = None
             ma20_val: Optional[float] = None
             ma_alignment: str = "-"
             macd_info: Optional[Dict[str, Any]] = None
             atr14_pct: Optional[float] = None
+            rsi6: Optional[float] = None
             rsi14: Optional[float] = None
             vol_ratio: Optional[float] = None
             pos_20d: Optional[float] = None
@@ -792,6 +923,7 @@ class MarketFetcher:
                 ma20 = sum(series[-20:]) / min(20, len(series))
                 ma60 = (sum(series[-60:]) / 60.0) if len(series) >= 60 else None
                 ma5_val = round(ma5, 3)
+                ma10_val = round(ma10, 3)
                 ma20_val = round(ma20, 3)
                 if ma5 > 0:
                     ma5_dev = round((price - ma5) / ma5 * 100.0, 2)
@@ -810,6 +942,7 @@ class MarketFetcher:
                 else:
                     ma_alignment = "均线缠绕/弱势"
 
+                rsi6 = _calc_rsi(series, 6)
                 rsi14 = _calc_rsi14(series)
                 macd_info = _calc_macd(series)
                 if h.get("highs") and h.get("lows"):
@@ -882,6 +1015,7 @@ class MarketFetcher:
                 "amount_wan": q["amount_wan"],
                 "volume_ratio": vol_ratio,
                 "ma5": ma5_val,
+                "ma10": ma10_val,
                 "ma20": ma20_val,
                 "ma5_dev_pct": ma5_dev,
                 "ma10_dev_pct": ma10_dev,
@@ -890,6 +1024,7 @@ class MarketFetcher:
                 "ma_alignment": ma_alignment,
                 "macd_state": macd_info["state"] if macd_info else "-",
                 "atr14_pct": atr14_pct,
+                "rsi6": rsi6,
                 "rsi14": rsi14,
                 "pos_20d_pct": pos_20d,
                 "high_5d": high_5d,
@@ -914,12 +1049,31 @@ class MarketFetcher:
             except OSError as exc:
                 logger.debug("保存盘中分时轨迹失败: %s", exc)
 
+        # 4. 量化内核合成：程序化大盘状态机 + 28只ETF横截面动量排位 + 份额资金流 + 跨境公允估值偏差
+        index_hist = self._hist_cache.get("indices", {})
+        market_regime = self.quant.evaluate_market_regime(
+            index_hist=index_hist,
+            live_indices=indices,
+            market_breadth=market_breadth,
+        )
+        momentum_ranking = self.quant.enrich_quotes_with_quant(
+            quotes=etf_quotes,
+            hist_symbols=hist_symbols,
+            global_markets=global_markets,
+            share_flows=share_flows,
+            hs300_closes=market_regime.get("hs300_closes"),
+        )
+        quant_board_md = self.quant.format_quant_board(market_regime, momentum_ranking, etf_quotes)
+
         indices_md = self.format_indices_summary(indices, market_breadth=market_breadth)
         return {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "has_premium": bool(fetch_premium),
             "indices": indices,
             "market_breadth": market_breadth,
+            "market_regime": market_regime,
+            "momentum_ranking": momentum_ranking,
+            "quant_board_markdown": quant_board_md,
             "global_markets": global_markets,
             "global_markdown": global_markets.get("markdown", "- 暂无"),
             "quotes": etf_quotes,
@@ -971,102 +1125,128 @@ class MarketFetcher:
         return "", None
 
     def _fetch_cls_telegraph(self, limit: int = 80) -> List[Dict[str, Any]]:
-        """拉取 7x24 实时快讯（财联社 + 东财全球 + 新浪三源均衡配额，按发布时间倒序取最新，绝不静默丢源）。"""
-        cls_items: List[Dict[str, Any]] = []
-        em_items: List[Dict[str, Any]] = []
-        sina_items: List[Dict[str, Any]] = []
-        seen_local: set[str] = set()
+        """并发拉取 7x24 实时快讯（财联社 + 东财全球 + 新浪三源并发 + 60 秒内存缓存，提速 3 倍）。"""
+        now = time.time()
+        if self._telegraph_cache and (now - self._telegraph_cache_ts) < 60 and self._telegraph_cache_limit >= limit:
+            return list(self._telegraph_cache[:limit])
 
-        def _append_to(
-            bucket: List[Dict[str, Any]],
+        cls_quota = max(20, int(limit * 0.45))
+        em_quota = max(25, int(limit * 0.40))
+        sina_quota = max(15, int(limit * 0.25))
+
+        def _make_item(
             t_str: str,
             title: str,
             raw: str,
             source: str,
             pub_date: str = "",
             pub_ts: Optional[float] = None,
-        ) -> None:
+        ) -> Optional[Dict[str, Any]]:
             cleaned = _clean_text(title, self.news_title_max_chars)
             if not cleaned:
-                return
-            fp = _news_fingerprint(cleaned)
-            if fp in seen_local:
-                return
-            seen_local.add(fp)
-            bucket.append(
-                {
-                    "time": t_str,
-                    "title": cleaned,
-                    "raw": raw,
-                    "source": source,
-                    "pub_date": pub_date,
-                    "pub_ts": pub_ts,
-                }
-            )
+                return None
+            return {
+                "time": t_str,
+                "title": cleaned,
+                "raw": raw,
+                "source": source,
+                "pub_date": pub_date,
+                "pub_ts": pub_ts,
+            }
 
-        cls_quota = max(20, int(limit * 0.45))
-        em_quota = max(25, int(limit * 0.40))
-        sina_quota = max(15, int(limit * 0.25))
-
-        if ak is not None:
-            # 1. 财联社电报（AKShare 1.20.41+ 更名为 stock_news_global_cls）
+        def _pull_cls() -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
             cls_fn = getattr(ak, "stock_news_global_cls", None) or getattr(ak, "stock_info_global_cls", None)
-            if cls_fn is not None:
-                try:
-                    df = cls_fn()
-                    if df is not None and not df.empty:
-                        for _, r in df.head(cls_quota).iterrows():
-                            title = str(r.get("标题", "") or "").strip()
-                            content = str(r.get("内容", "") or "").strip()
-                            text = title if len(title) >= 8 else (content or title)
-                            d_raw = str(r.get("发布日期", "") or "").strip()[:10]
-                            t_raw = str(r.get("发布时间", "") or r.get("时间", "") or "").strip()
-                            pub_date, pub_ts = self._parse_news_date(t_raw, fallback_date=d_raw)
-                            t_short = t_raw[:5] if len(t_raw) <= 8 else t_raw[-8:-3]
-                            _append_to(cls_items, t_short, text, f"{title} {content}", "财联社", pub_date, pub_ts)
-                except Exception as exc:
-                    logger.debug("AKShare 财联社电报抓取失败: %s", exc)
+            if cls_fn is None:
+                return out
+            try:
+                df = cls_fn()
+                if df is not None and not df.empty:
+                    for _, r in df.head(cls_quota).iterrows():
+                        title = str(r.get("标题", "") or "").strip()
+                        content = str(r.get("内容", "") or "").strip()
+                        text = title if len(title) >= 8 else (content or title)
+                        d_raw = str(r.get("发布日期", "") or "").strip()[:10]
+                        t_raw = str(r.get("发布时间", "") or r.get("时间", "") or "").strip()
+                        pub_date, pub_ts = self._parse_news_date(t_raw, fallback_date=d_raw)
+                        t_short = t_raw[:5] if len(t_raw) <= 8 else t_raw[-8:-3]
+                        it = _make_item(t_short, text, f"{title} {content}", "财联社", pub_date, pub_ts)
+                        if it:
+                            out.append(it)
+            except Exception as exc:
+                logger.debug("AKShare 财联社电报抓取失败: %s", exc)
+            return out
 
-            # 2. 东方财富 7x24 全球财经快讯
+        def _pull_em() -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
             em_fn = getattr(ak, "stock_news_global_em", None) or getattr(ak, "stock_info_global_em", None)
-            if em_fn is not None:
-                try:
-                    df = em_fn()
-                    if df is not None and not df.empty:
-                        for _, r in df.head(em_quota).iterrows():
-                            title = str(r.get("标题", "") or "").strip()
-                            summary = str(r.get("摘要", "") or "").strip()
-                            text = title or summary
-                            t_raw = str(r.get("发布时间", "") or "").strip()
-                            pub_date, pub_ts = self._parse_news_date(t_raw)
-                            t_short = t_raw[-8:-3] if len(t_raw) >= 8 else t_raw[:5]
-                            _append_to(em_items, t_short, text, f"{title} {summary}", "东财快讯", pub_date, pub_ts)
-                except Exception as exc:
-                    logger.debug("AKShare 东财快讯抓取失败: %s", exc)
+            if em_fn is None:
+                return out
+            try:
+                df = em_fn()
+                if df is not None and not df.empty:
+                    for _, r in df.head(em_quota).iterrows():
+                        title = str(r.get("标题", "") or "").strip()
+                        summary = str(r.get("摘要", "") or "").strip()
+                        text = title or summary
+                        t_raw = str(r.get("发布时间", "") or "").strip()
+                        pub_date, pub_ts = self._parse_news_date(t_raw)
+                        t_short = t_raw[-8:-3] if len(t_raw) >= 8 else t_raw[:5]
+                        it = _make_item(t_short, text, f"{title} {summary}", "东财快讯", pub_date, pub_ts)
+                        if it:
+                            out.append(it)
+            except Exception as exc:
+                logger.debug("AKShare 东财快讯抓取失败: %s", exc)
+            return out
 
-            # 3. 合并新浪 7x24 快讯
+        def _pull_sina() -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
             sina_fn = getattr(ak, "stock_news_global_sina", None) or getattr(ak, "stock_info_global_sina", None)
-            if sina_fn is not None:
-                try:
-                    df = sina_fn()
-                    if df is not None and not df.empty:
-                        for _, r in df.head(sina_quota).iterrows():
-                            content = str(r.get("内容", "") or "").strip()
-                            t_raw = str(r.get("时间", "") or "").strip()
-                            pub_date, pub_ts = self._parse_news_date(t_raw)
-                            t_short = t_raw[-8:-3] if len(t_raw) >= 8 else t_raw[:5]
-                            _append_to(sina_items, t_short, content, content, "新浪快讯", pub_date, pub_ts)
-                except Exception as exc:
-                    logger.debug("新浪快讯抓取失败: %s", exc)
+            if sina_fn is None:
+                return out
+            try:
+                df = sina_fn()
+                if df is not None and not df.empty:
+                    for _, r in df.head(sina_quota).iterrows():
+                        content = str(r.get("内容", "") or "").strip()
+                        t_raw = str(r.get("时间", "") or "").strip()
+                        pub_date, pub_ts = self._parse_news_date(t_raw)
+                        t_short = t_raw[-8:-3] if len(t_raw) >= 8 else t_raw[:5]
+                        it = _make_item(t_short, content, content, "新浪快讯", pub_date, pub_ts)
+                        if it:
+                            out.append(it)
+            except Exception as exc:
+                logger.debug("新浪快讯抓取失败: %s", exc)
+            return out
 
-        # 三源轮询交错合并后按时间戳降序排列，确保每个源都有代表且最新电报排在最前
+        cls_items: List[Dict[str, Any]] = []
+        em_items: List[Dict[str, Any]] = []
+        sina_items: List[Dict[str, Any]] = []
+        if ak is not None:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_cls = pool.submit(_pull_cls)
+                f_em = pool.submit(_pull_em)
+                f_sina = pool.submit(_pull_sina)
+                cls_items = f_cls.result()
+                em_items = f_em.result()
+                sina_items = f_sina.result()
+
+        # 三源轮询交错合并去重后按时间戳降序排列
         merged: List[Dict[str, Any]] = []
+        seen_local: set[str] = set()
         max_len = max(len(cls_items), len(em_items), len(sina_items), 0)
         for i in range(max_len):
             for b in (cls_items, em_items, sina_items):
                 if i < len(b):
-                    merged.append(b[i])
+                    fp = _news_fingerprint(b[i]["title"])
+                    if fp not in seen_local:
+                        seen_local.add(fp)
+                        merged.append(b[i])
         merged.sort(key=lambda x: float(x.get("pub_ts") or 0.0), reverse=True)
+        if merged:
+            self._telegraph_cache = list(merged)
+            self._telegraph_cache_ts = now
+            self._telegraph_cache_limit = max(limit, len(merged))
         return merged[:limit]
 
     def _fetch_symbol_news_em(self, symbol: str, limit: int = 5, today_only: bool = True) -> List[Dict[str, Any]]:
@@ -1511,37 +1691,56 @@ class MarketFetcher:
         if not candidates:
             return "（无候选 ETF）"
         lines = [
-            "|状态|代码|名称|板块|制度|现价|涨跌%|超额%|10m速%|量比|MA5/20/60偏%|均线/MACD|RSI|ATR%|20日位%|溢价%|触发原因|",
-            "|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---|",
+            "|状态|代码|名称|风险簇|制度|现价|涨跌%|动量排位(分/R²)|量比|MA5/20/60偏%|均线/MACD|RSI6/14(20日位)|ATR%|资金流|溢价/公允偏|触发原因|",
+            "|---|---|---|---|---|---:|---:|---|---:|---|---|---:|---:|---|---|---|",
         ]
         for c in candidates:
             q = c["quote"]
             status = c["holding_label"]
             rule = "T+0" if q["is_t0"] else "T+1"
+            cluster = q.get("risk_cluster") or q.get("category", "-")
             vr = f"{q['volume_ratio']:.2f}" if q.get("volume_ratio") is not None else "-"
             m5 = f"{q['ma5_dev_pct']:+.1f}" if q.get("ma5_dev_pct") is not None else "-"
             m20 = f"{q['ma20_dev_pct']:+.1f}" if q.get("ma20_dev_pct") is not None else "-"
             m60 = f"{q['ma60_dev_pct']:+.1f}" if q.get("ma60_dev_pct") is not None else "-"
             ma_s = f"{m5}/{m20}/{m60}"
             trend_s = f"{q.get('ma_alignment', '-')}/{q.get('macd_state', '-')}"
-            rsi = f"{q['rsi14']:.1f}" if q.get("rsi14") is not None else "-"
+            rsi14_s = f"{q['rsi14']:.0f}" if q.get("rsi14") is not None else "-"
+            rsi6_s = f"{q['rsi6']:.0f}" if q.get("rsi6") is not None else "-"
+            p20_s = f"{q['pos_20d_pct']:.0f}%" if q.get("pos_20d_pct") is not None else "-"
+            rsi = f"{rsi6_s}/{rsi14_s}({p20_s})"
             atr = f"{q['atr14_pct']:.2f}" if q.get("atr14_pct") is not None else "-"
-            p20 = f"{q['pos_20d_pct']:.0f}" if q.get("pos_20d_pct") is not None else "-"
-            alpha = f"{q.get('alpha_vs_hs300_pct', 0.0):+.2f}"
-            s10 = f"{q.get('surge_10m_pct', 0.0):+.2f}"
+
+            if q.get("mom_rank") is not None and q.get("mom_score") is not None:
+                r2_s = f"{q['mom_r2']:.2f}" if q.get("mom_r2") is not None else "-"
+                mom_s = f"#{q['mom_rank']}/{q.get('mom_total', 28)}({q['mom_score']:+.0f}/{r2_s})"
+            else:
+                mom_s = "-"
+
+            flow_tag = q.get("share_flow_tag", "-")
+            if q.get("share_chg_5d_pct") is not None:
+                flow_s = f"{flow_tag}({q['share_chg_5d_pct']:+.1f}%)"
+            elif q.get("main_inflow_pct") is not None:
+                flow_s = f"{flow_tag}(主力{q['main_inflow_pct']:+.1f}%)"
+            else:
+                flow_s = "-"
+
             if q.get("premium_pct") is not None:
-                prem = f"{q['premium_pct']:+.2f}"
+                prem = f"{q['premium_pct']:+.2f}%"
             else:
                 prem = "MISSING" if q.get("is_cross_border") else "-"
+            if q.get("fair_gap_pct") is not None:
+                prem = f"{prem}/偏{q['fair_gap_pct']:+.1f}%"
+
             reasons = "、".join(c.get("reasons", [])) or "定时播报"
             if c.get("is_held") and c.get("effective_stop"):
                 if c.get("hard_stop_hit"):
-                    reasons = f"{reasons} | [硬止损已触达:{c['effective_stop']:.3f}]"
+                    reasons = f"{reasons} | [硬止损已确认:{c['effective_stop']:.3f}]"
                 elif c.get("stop_gap_pct") is not None:
                     reasons = f"{reasons} | [未破硬止损:{c['effective_stop']:.3f},还差{c['stop_gap_pct']:+.2f}%]"
             lines.append(
-                f"|{status}|{q['symbol']}|{q['name']}|{q['category']}|{rule}|{q['price']:.3f}|"
-                f"{q['pct_chg']:+.2f}|{alpha}|{s10}|{vr}|{ma_s}|{trend_s}|{rsi}|{atr}|{p20}|{prem}|{reasons}|"
+                f"|{status}|{q['symbol']}|{q['name']}|{cluster}|{rule}|{q['price']:.3f}|"
+                f"{q['pct_chg']:+.2f}|{mom_s}|{vr}|{ma_s}|{trend_s}|{rsi}|{atr}|{flow_s}|{prem}|{reasons}|"
             )
         return "\n".join(lines)
 

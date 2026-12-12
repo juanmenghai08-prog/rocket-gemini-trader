@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.quant_engine import get_risk_cluster
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,18 +40,41 @@ def _resolve_api_key(raw_value: str) -> str:
 
 
 def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    """容错提取大模型返回的 JSON 对象（自动剥离 <think> 思考块、围栏、尾逗号与裸换行，大幅减少无效重试）。"""
     text = (raw_text or "").strip()
+    # 1. 剥离推理模型可能输出的 <think>...</think>
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+
+    def _try_loads(s: str) -> Optional[Dict[str, Any]]:
+        for candidate in (
+            s,
+            re.sub(r",\s*([}\]])", r"\1", s),  # 清理尾逗号
+        ):
+            try:
+                obj = json.loads(candidate, strict=False)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        return None
+
+    parsed = _try_loads(text)
+    if parsed is None:
         start = text.find("{")
         end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            raise
-        parsed = json.loads(text[start : end + 1])
+        if start != -1 and end != -1 and end > start:
+            body = text[start : end + 1]
+            parsed = _try_loads(body)
+            if parsed is None:
+                # 清理单行 JS 注释并重试一次
+                no_comments = re.sub(r"(?m)^\s*//.*$", "", body)
+                parsed = _try_loads(no_comments)
+    if parsed is None:
+        # 触发标准 JSONDecodeError 便于上层日志定位
+        parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise ValueError("LLM 返回 JSON 根元素不是对象")
     return parsed
@@ -73,6 +98,7 @@ class LLMBrain:
         self.base_dir = base_dir
         self.llm_cfg: Dict[str, Any] = config.get("llm", {})
         self.risk_cfg: Dict[str, Any] = config.get("risk_control", {})
+        self.quant_cfg: Dict[str, Any] = config.get("quant", {})
         self.etf_pool: List[Dict[str, Any]] = config.get("etf_pool", [])
         self.etf_meta: Dict[str, Dict[str, Any]] = {
             str(item["symbol"]).zfill(6): item for item in self.etf_pool
@@ -99,11 +125,147 @@ class LLMBrain:
         self.model: str = self._resolve_env_or_default(
             str(self.llm_cfg.get("model", "")), "LLM_MODEL", "deepseek-chat"
         )
+        fast_m = self._resolve_env_or_default(str(self.llm_cfg.get("fast_model", "")), "LLM_FAST_MODEL", "")
+        self.fast_model: str = fast_m or self.model
+        # 自动容灾备用模型链（支持 settings.yaml fallback_models 或环境变量 LLM_FALLBACK_MODELS 逗号分隔）
+        env_fallbacks = [
+            x.strip() for x in os.environ.get("LLM_FALLBACK_MODELS", "").split(",") if x.strip()
+        ]
+        cfg_fallbacks = [
+            str(x).strip() for x in (self.llm_cfg.get("fallback_models") or []) if str(x).strip()
+        ]
+        self.fallback_models: List[str] = env_fallbacks or cfg_fallbacks
+        self.model_cooldown_seconds: float = float(self.llm_cfg.get("model_cooldown_seconds", 300))
+        self.disable_thinking: bool = bool(self.llm_cfg.get("disable_thinking", True))
         self.temperature: float = float(self.llm_cfg.get("temperature", 0.2))
         self.max_tokens: int = int(self.llm_cfg.get("max_tokens", 2048))
-        self.timeout_seconds: float = float(self.llm_cfg.get("timeout_seconds", 60))
-        self.max_retries: int = int(self.llm_cfg.get("max_retries", 3))
-        self.retry_backoff: float = float(self.llm_cfg.get("retry_backoff_seconds", 2.0))
+        self.cro_max_tokens: int = int(self.llm_cfg.get("cro_max_tokens", 900))
+        self.chat_max_tokens: int = int(self.llm_cfg.get("chat_max_tokens", 750))
+        self.router_max_tokens: int = int(self.llm_cfg.get("router_max_tokens", 512))
+        self.timeout_seconds: float = float(self.llm_cfg.get("timeout_seconds", 22))
+        self.connect_timeout_seconds: float = float(self.llm_cfg.get("connect_timeout_seconds", 6.0))
+        self.fallback_timeout_seconds: float = float(self.llm_cfg.get("fallback_timeout_seconds", 25))
+        self.total_failover_budget_seconds: float = float(self.llm_cfg.get("total_failover_budget_seconds", 65))
+        self.min_fallback_reserve_seconds: float = float(self.llm_cfg.get("min_fallback_reserve_seconds", 20))
+        self.cro_total_budget_seconds: float = float(self.llm_cfg.get("cro_total_budget_seconds", 40))
+        self.chat_total_budget_seconds: float = float(self.llm_cfg.get("chat_total_budget_seconds", 42))
+        self.router_total_budget_seconds: float = float(self.llm_cfg.get("router_total_budget_seconds", 28))
+        self.switch_pause_seconds: float = float(self.llm_cfg.get("switch_pause_seconds", 0.3))
+        self.max_retries: int = int(self.llm_cfg.get("max_retries", 2))
+        self.retry_backoff: float = float(self.llm_cfg.get("retry_backoff_seconds", 1.0))
+
+        # 复用持久化 OpenAI/httpx 连接池（避免每次请求重新 TLS 握手，并关闭 SDK 内置重试防 3x3 叠乘）
+        self._client: Any = None
+        self._thinking_unsupported_models: set[str] = set()
+        self._model_cooldown_until: Dict[str, float] = {}
+        self.last_used_model: str = self.model
+
+    def _make_timeout(self, read_seconds: float) -> Any:
+        """构造带短建连超时的 httpx.Timeout：TCP/TLS 卡死 6s 快速失败，读超时按预留预算动态分配。"""
+        read_s = max(4.0, float(read_seconds))
+        conn_s = min(self.connect_timeout_seconds, read_s)
+        try:
+            import httpx
+
+            return httpx.Timeout(connect=conn_s, read=read_s, write=min(10.0, read_s), pool=5.0)
+        except Exception:
+            return read_s
+
+    def _calc_attempt_timeout(
+        self,
+        deadline: float,
+        is_fallback: bool,
+        has_next_fallback: bool,
+        primary_cap: float,
+    ) -> Optional[float]:
+        """根据总时间预算与预留切换时间计算本次模型调用上限，确保主模型绝不耗光备用模型的切换窗口。"""
+        remaining = deadline - time.time()
+        if remaining <= 3.0:
+            return None
+        if not is_fallback:
+            if has_next_fallback:
+                reserve = min(self.min_fallback_reserve_seconds, remaining * 0.45)
+                allowed = max(6.0, remaining - reserve)
+                return round(min(primary_cap, allowed), 2)
+            return round(min(primary_cap, remaining), 2)
+        # 备用模型：优先给足 fallback_timeout_seconds；若后面还有次级备用且余额充裕，为其再留 8s 兜底
+        fb_cap = self.fallback_timeout_seconds
+        if has_next_fallback and remaining > 22.0:
+            return round(min(fb_cap, remaining - 8.0), 2)
+        return round(min(fb_cap, remaining), 2)
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from openai import OpenAI
+
+            self._client = OpenAI(
+                api_key=self.api_key,
+                base_url=self.base_url,
+                timeout=self._make_timeout(self.timeout_seconds),
+                max_retries=0,
+            )
+        return self._client
+
+    def _build_model_chain(self, preferred_model: Optional[str] = None) -> List[str]:
+        """构建去重后的模型容灾链：健康模型排前，处于熔断冷却期的故障模型暂放末尾兜底。"""
+        raw_chain: List[str] = []
+        for m in [preferred_model, self.model, *self.fallback_models]:
+            ms = (m or "").strip()
+            if ms and ms not in raw_chain:
+                raw_chain.append(ms)
+        now = time.time()
+        healthy = [m for m in raw_chain if self._model_cooldown_until.get(m, 0.0) <= now]
+        cooling = [m for m in raw_chain if self._model_cooldown_until.get(m, 0.0) > now]
+        return healthy + cooling
+
+    def _mark_model_cooldown(self, model_name: str, exc: Exception) -> None:
+        """将故障模型置入熔断冷却，避免后续请求继续重复卡在同一个不可用模型上。"""
+        err_l = str(exc).lower()
+        # 未开通/不存在的模型延长冷却至 1 小时；超时/5xx/429 冷却 model_cooldown_seconds（默认 5 分钟）
+        if any(k in err_l for k in ("not activated", "model_not_found", "404", "403", "access denied")):
+            cd = max(self.model_cooldown_seconds, 3600.0)
+        else:
+            cd = self.model_cooldown_seconds
+        self._model_cooldown_until[model_name] = time.time() + cd
+
+    @staticmethod
+    def _is_model_unavailable_error(exc: Exception) -> bool:
+        """判断异常是否属于模型/服务端不可用（超时、限流、5xx、未开通、配额不足），应立即切备用模型。"""
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        name_l = type(exc).__name__.lower()
+        if any(k in name_l for k in ("timeout", "connection", "ratelimit", "internalserver", "serviceunavailable", "apistatus", "permission", "notfound")):
+            return True
+        err_l = str(exc).lower()
+        return any(
+            k in err_l
+            for k in (
+                "timeout", "timed out", "429", "500", "502", "503", "504", "403", "404",
+                "rate limit", "quota", "overloaded", "unavailable", "not activated",
+                "model_not_found", "connection", "connection aborted", "10054", "强迫关闭",
+                "reset by peer", "ssl", "eof", "remoteprotocol",
+            )
+        )
+
+    def _invoke_completion(self, client: Any, model_name: str, req_kwargs: Dict[str, Any]) -> Any:
+        """带 enable_thinking 参数自适应降级的单次补全请求。"""
+        kwargs = dict(req_kwargs)
+        kwargs["model"] = model_name
+        if self.disable_thinking and model_name not in self._thinking_unsupported_models:
+            kwargs["extra_body"] = {"enable_thinking": False}
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as param_exc:
+            err_s = str(param_exc).lower()
+            if (
+                "extra_body" in kwargs
+                and ("enable_thinking" in err_s or "unrecognized" in err_s or "unknown" in err_s)
+                and "not activated" not in err_s
+            ):
+                self._thinking_unsupported_models.add(model_name)
+                kwargs.pop("extra_body", None)
+                return client.chat.completions.create(**kwargs)
+            raise
 
     @staticmethod
     def _resolve_env_or_default(raw_value: str, env_name: str, default: str) -> str:
@@ -118,36 +280,114 @@ class LLMBrain:
             return self.risk_checklist_path.read_text(encoding="utf-8").strip()
         return "- 严格区分 T+0 与 T+1、100 份整数倍、单笔 <= 50% 总资产、跨境溢价率 <= 3.0%。"
 
-    def _call_deepseek_json(self, system_role: str, prompt: str, max_tokens: Optional[int] = None) -> Dict[str, Any]:
-        from openai import OpenAI
-
+    def _call_deepseek_json(
+        self,
+        system_role: str,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+        model_override: Optional[str] = None,
+        timeout_override: Optional[float] = None,
+        total_budget_override: Optional[float] = None,
+        tag: str = "json",
+    ) -> Dict[str, Any]:
         if not self.api_key:
             raise ValueError("未配置 DEEPSEEK_API_KEY（或 LLM_API_KEY）环境变量")
 
-        client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.timeout_seconds)
+        client = self._get_client()
+        model_chain = self._build_model_chain(preferred_model=model_override)
+        primary_cap = float(timeout_override or self.timeout_seconds)
+        total_budget = float(total_budget_override or max(self.total_failover_budget_seconds, primary_cap + self.min_fallback_reserve_seconds))
+        deadline = time.time() + total_budget
+        base_kwargs: Dict[str, Any] = {
+            "temperature": self.temperature,
+            "max_tokens": max_tokens or self.max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_role},
+                {"role": "user", "content": prompt},
+            ],
+        }
+
         last_exc: Optional[Exception] = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                resp = client.chat.completions.create(
-                    model=self.model,
-                    temperature=self.temperature,
-                    max_tokens=max_tokens or self.max_tokens,
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": system_role},
-                        {"role": "user", "content": prompt},
-                    ],
+        for idx, use_model in enumerate(model_chain):
+            has_next = idx + 1 < len(model_chain)
+            # 同一模型：若发生服务不可用/超时则立刻切下一个备用模型；仅偶发 JSON 格式异常时原模型最多轻重试 1 次
+            per_model_tries = 1 if len(model_chain) > 1 else self.max_retries
+            for attempt in range(1, max(2, per_model_tries) + 1):
+                attempt_timeout = self._calc_attempt_timeout(
+                    deadline=deadline,
+                    is_fallback=(idx > 0),
+                    has_next_fallback=has_next,
+                    primary_cap=primary_cap,
                 )
-                content = resp.choices[0].message.content if resp.choices else ""
-                if not content:
-                    raise ValueError("DeepSeek 返回空内容")
-                return _extract_json_object(content)
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    sleep_sec = self.retry_backoff * (2 ** (attempt - 1))
-                    logger.warning("[DeepSeek] 第 %d/%d 次调用失败: %s，%.1fs 后重试...", attempt, self.max_retries, exc, sleep_sec)
-                    time.sleep(sleep_sec)
+                if attempt_timeout is None:
+                    logger.warning("[LLM:%s] 容灾总时间预算(%.0fs)已耗尽，停止继续切模", tag, total_budget)
+                    break
+                call_kwargs = dict(base_kwargs)
+                call_kwargs["timeout"] = self._make_timeout(attempt_timeout)
+                t0 = time.time()
+                try:
+                    resp = self._invoke_completion(client, use_model, call_kwargs)
+                    content = resp.choices[0].message.content if resp.choices else ""
+                    if not content:
+                        raise ValueError(f"{use_model} 返回空内容")
+                    parsed = _extract_json_object(content)
+                    self._model_cooldown_until.pop(use_model, None)
+                    self.last_used_model = use_model
+                    logger.info(
+                        "[LLM:%s] 成功 耗时=%.2fs | model=%s%s | prompt=%d字 | resp=%d字",
+                        tag,
+                        time.time() - t0,
+                        use_model,
+                        " (备用容灾)" if idx > 0 else "",
+                        len(prompt),
+                        len(content),
+                    )
+                    return parsed
+                except Exception as exc:
+                    last_exc = exc
+                    is_unavail = self._is_model_unavailable_error(exc)
+                    if is_unavail:
+                        self._mark_model_cooldown(use_model, exc)
+                        next_m = model_chain[idx + 1] if has_next else None
+                        if next_m:
+                            rem_left = max(0.0, deadline - time.time())
+                            logger.warning(
+                                "[LLM:%s] 模型 %s 不可用(%.1fs: %s)，预留剩余 %.1fs 立即切换备用模型 -> %s",
+                                tag,
+                                use_model,
+                                time.time() - t0,
+                                str(exc)[:90],
+                                rem_left,
+                                next_m,
+                            )
+                            if self.switch_pause_seconds > 0:
+                                time.sleep(self.switch_pause_seconds)
+                            break  # 立刻切下一个备用模型，不在故障模型上空等重试
+                    if attempt < max(2, per_model_tries) and not is_unavail:
+                        sleep_sec = min(self.retry_backoff, 1.0)
+                        logger.warning(
+                            "[LLM:%s] %s 第 %d 次输出解析失败(%.1fs): %s，%.1fs 后重试...",
+                            tag,
+                            use_model,
+                            attempt,
+                            time.time() - t0,
+                            str(exc)[:90],
+                            sleep_sec,
+                        )
+                        time.sleep(sleep_sec)
+                    else:
+                        if has_next:
+                            logger.warning(
+                                "[LLM:%s] 模型 %s 连续失败(%s)，切换备用模型 -> %s",
+                                tag,
+                                use_model,
+                                str(exc)[:90],
+                                model_chain[idx + 1],
+                            )
+                            if self.switch_pause_seconds > 0:
+                                time.sleep(self.switch_pause_seconds)
+                        break
         assert last_exc is not None
         raise last_exc
 
@@ -170,6 +410,7 @@ class LLMBrain:
         recent_journal: str,
         trade_pace_info: str,
         model_memory: str = "",
+        quant_board: str = "",
     ) -> str:
         template = self.prompt_template_path.read_text(encoding="utf-8")
         replacements = {
@@ -177,6 +418,7 @@ class LLMBrain:
             "{{current_time}}": current_time,
             "{{push_reason}}": push_reason,
             "{{market_indices}}": indices_markdown,
+            "{{quant_board}}": quant_board or "- 暂无量化状态机与动量排位数据",
             "{{global_markets}}": global_markets or "- 暂无实时外盘数据",
             "{{watchlist_breadth}}": watchlist_breadth or "- 暂无自选广度数据",
             "{{intraday_plan}}": intraday_plan or "- 今日暂无盘前/盘中作战计划记录",
@@ -195,6 +437,15 @@ class LLMBrain:
             rendered = rendered.replace(k, v)
         return rendered
 
+    @staticmethod
+    def _clamp_tier_by_regime(tier: str, max_allowed_tier: str) -> tuple[str, bool]:
+        order = {"C_PROBE": 1, "B_STANDARD": 2, "A_SNIPER": 3}
+        t = (tier or "B_STANDARD").strip().upper()
+        m = (max_allowed_tier or "A_SNIPER").strip().upper()
+        if order.get(t, 2) > order.get(m, 3):
+            return m, True
+        return t, False
+
     def _tier_ratio(self, tier: str) -> float:
         t = (tier or "").strip().upper()
         if t == "A_SNIPER":
@@ -204,13 +455,15 @@ class LLMBrain:
         return float(self.risk_cfg.get("tier_b_standard_ratio", 0.40))
 
     def _atr_default_sl_tp(self, live_price: float, atr14_pct: Optional[float]) -> tuple[float, float]:
-        """按品种 ATR(14) 自适应计算止损止盈（低波紧止损 -2.5%，高波宽止损上限 -6.0%防洗盘）。"""
-        mult = float(self.risk_cfg.get("atr_stop_loss_multiplier", 1.5))
+        """按品种 ATR(14) 自适应计算宽幅止损与参考目标（2.0×ATR，范围 4%~11%，留足呼吸空间防震荡洗盘）。"""
+        mult = float(self.risk_cfg.get("atr_stop_loss_multiplier", 2.0))
+        min_sl = float(self.risk_cfg.get("min_stop_loss_pct", 4.0)) / 100.0
+        max_sl = float(self.risk_cfg.get("max_stop_loss_pct", 11.0)) / 100.0
         if atr14_pct is not None and float(atr14_pct) > 0:
-            sl_frac = min(0.06, max(0.025, float(atr14_pct) / 100.0 * mult))
-            tp_frac = min(0.14, max(0.06, sl_frac * 2.0))
+            sl_frac = min(max_sl, max(min_sl, float(atr14_pct) / 100.0 * mult))
+            tp_frac = min(0.20, max(0.08, sl_frac * 1.8))
         else:
-            sl_frac, tp_frac = 0.04, 0.08
+            sl_frac, tp_frac = 0.08, 0.14
         return round(live_price * (1.0 - sl_frac), 3), round(live_price * (1.0 + tp_frac), 3)
 
     def _validate_and_normalize_recommendations(
@@ -221,12 +474,21 @@ class LLMBrain:
         valuation: Dict[str, Any],
         estimate_commission_fn: Any,
         daily_trades_used: int = 0,
+        market_regime: Optional[Dict[str, Any]] = None,
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        """对每只标的的 AI 建议执行硬风控铁闸校验（含 T+0/T+1 隔离、三档动态仓位、只加赢家铁律与 ATR 自适应止损）。"""
+        """对每只标的的 AI 建议执行硬风控铁闸校验（含大盘三态总仓位帽、风险簇暴露帽、T+0/T+1 隔离与只加赢家铁律）。"""
         lot_size = int(self.risk_cfg.get("min_lot_size", 100))
         max_ratio = float(self.risk_cfg.get("max_single_position_ratio", 0.50))
         max_total_sym_ratio = float(self.risk_cfg.get("max_total_single_symbol_ratio", 0.60))
-        forbid_avg_down = bool(self.risk_cfg.get("forbid_averaging_down", True))
+        forbid_avg_down = bool(self.risk_cfg.get("forbid_averaging_down", False))
+        allow_dip_add = bool(self.risk_cfg.get("allow_structured_dip_add", True))
+        max_dip_adds = int(self.risk_cfg.get("max_dip_add_count", 1))
+        dip_min_dd = float(self.risk_cfg.get("dip_add_min_drawdown_pct", -3.5))
+        dip_max_dd = float(self.risk_cfg.get("dip_add_max_drawdown_pct", -9.0))
+        anti_chase_ma5 = float(self.risk_cfg.get("anti_chase_max_ma5_dev_pct", 3.0))
+        anti_chase_ma20 = float(self.risk_cfg.get("anti_chase_max_ma20_dev_pct", 7.5))
+        anti_chase_ret5_mult = float(self.risk_cfg.get("anti_chase_max_ret5d_atr_mult", 2.0))
         min_buffer = float(self.risk_cfg.get("min_cash_buffer", 10.00))
         max_prem = float(self.risk_cfg.get("cross_border_max_premium_pct", 3.0))
         fail_closed_missing_prem = bool(self.risk_cfg.get("fail_closed_on_missing_premium", True))
@@ -235,10 +497,31 @@ class LLMBrain:
         max_daily_trades = int(self.risk_cfg.get("max_daily_trades", 5))
         quota_left = max(0, max_daily_trades - int(daily_trades_used))
 
+        # v5.0 大盘状态机总仓位硬帽 & 单一风险簇暴露硬帽
+        regime = market_regime or {}
+        regime_state = str(regime.get("state", "RANGE")).upper()
+        regime_max_exp = float(regime.get("max_portfolio_ratio", 0.90 if not market_regime else 0.60))
+        regime_max_tier = str(regime.get("max_allowed_tier", "A_SNIPER" if not market_regime else "B_STANDARD")).upper()
+        max_cluster_ratio = float(self.quant_cfg.get("max_risk_cluster_ratio", 0.60))
+        custom_clusters = dict(self.quant_cfg.get("risk_clusters") or {})
+
         total_assets = float(valuation.get("total_assets", 0.0))
         cash_available = float(portfolio_state.get("cash_available", 0.0))
         remaining_cash = cash_available  # 单张卡片多笔买入时累计扣减，防止总金额超支
         positions = portfolio_state.get("positions", {})
+        quotes_map = quotes or {}
+
+        # 计算当前已有总持仓市值与各宏观风险簇暴露
+        projected_mv = float(valuation.get("market_value", 0.0))
+        cluster_mv: Dict[str, float] = {}
+        for psym, pinfo in positions.items():
+            pqty = int(pinfo.get("total_qty", 0))
+            if pqty <= 0:
+                continue
+            p_meta = self.etf_meta.get(psym, {})
+            p_cluster = get_risk_cluster(p_meta.get("category", ""), custom_clusters)
+            p_live = float(quotes_map.get(psym, {}).get("price") or pinfo.get("avg_cost") or 0.0)
+            cluster_mv[p_cluster] = cluster_mv.get(p_cluster, 0.0) + pqty * p_live
 
         by_sym: Dict[str, Dict[str, Any]] = {}
         for r in raw_recs or []:
@@ -289,15 +572,70 @@ class LLMBrain:
                     qty = int(pos.get("available_qty", 0))
                     risk_notes.append("触及硬止损/移动保本线，铁律强制执行止损清仓")
 
-            # 1.4 铁律：绝不给亏损持仓摊平补仓（只加赢家，不救输家）
-            if action == "ADD" and is_held and pos is not None and forbid_avg_down:
+            # 1.4 计划内结构补仓 vs 破位禁摊平（低买高卖：允许未破位且回撤到位时最多补 1 次，绝不无脑摊平）
+            if action == "ADD" and is_held and pos is not None:
                 avg_c = float(pos.get("avg_cost", live_price))
                 pnl_pct = ((live_price - avg_c) / avg_c * 100.0) if avg_c > 0 else 0.0
                 if pnl_pct < -0.5:
-                    action = "HOLD"
+                    dip_adds = int(pos.get("dip_add_count", 0))
+                    if forbid_avg_down or (not allow_dip_add):
+                        action = "HOLD"
+                        qty = 0
+                        raw_tier = ""
+                        risk_notes.append(f"当前浮亏{pnl_pct:+.1f}%，已按风控拦截亏损加仓")
+                    elif hard_stop_hit or pnl_pct < dip_max_dd:
+                        action = "HOLD"
+                        qty = 0
+                        raw_tier = ""
+                        risk_notes.append(f"浮亏{pnl_pct:+.1f}%已超结构补仓底线({dip_max_dd:.1f}%)，严禁破位摊平")
+                    elif dip_adds >= max_dip_adds:
+                        action = "HOLD"
+                        qty = 0
+                        raw_tier = ""
+                        risk_notes.append(f"该标的已完成{dip_adds}次计划内低吸补仓(上限{max_dip_adds}次)，不再加码")
+                    elif pnl_pct > dip_min_dd:
+                        action = "HOLD"
+                        qty = 0
+                        raw_tier = ""
+                        risk_notes.append(f"浮亏仅{pnl_pct:+.1f}%尚未回撤到计划补仓区({dip_min_dd:.1f}%~{dip_max_dd:.1f}%)，先持股等待")
+                    else:
+                        # 合法计划内结构低吸补仓：默认限制为 C_PROBE 轻仓补单控制风险
+                        if raw_tier == "A_SNIPER":
+                            raw_tier = "C_PROBE"
+                        risk_notes.append(f"计划内结构低吸补仓({dip_adds + 1}/{max_dip_adds}次,浮亏{pnl_pct:+.1f}%)")
+
+            # 1.45 【v5.1 防追高乖离率铁闸】：严禁在已涨高/远离均线时追买，自动转潜伏线等回踩！
+            anti_chase_trap: Optional[Dict[str, Any]] = None
+            if action == "BUY":
+                m5_d = q.get("ma5_dev_pct")
+                m20_d = q.get("ma20_dev_pct")
+                r5_d = q.get("ret_5d_pct")
+                atr_v = q.get("atr14_pct")
+                chase_reasons: List[str] = []
+                if m5_d is not None and float(m5_d) > anti_chase_ma5:
+                    chase_reasons.append(f"偏离MA5达+{float(m5_d):.1f}%>{anti_chase_ma5:.1f}%")
+                if m20_d is not None and float(m20_d) > anti_chase_ma20:
+                    chase_reasons.append(f"偏离MA20达+{float(m20_d):.1f}%>{anti_chase_ma20:.1f}%")
+                if r5_d is not None and atr_v is not None and float(atr_v) > 0 and float(r5_d) > float(atr_v) * anti_chase_ret5_mult:
+                    chase_reasons.append(f"近5日已涨+{float(r5_d):.1f}%>{anti_chase_ret5_mult:.1f}×ATR")
+                if chase_reasons:
+                    # 优先把潜伏目标价锚定在真实 MA5 / MA10 支撑位；缺失均线时才兜底现价下方 2.5%
+                    ma_candidates = [
+                        float(p)
+                        for p in (q.get("ma5"), q.get("ma10"))
+                        if p and 0 < float(p) < live_price * 0.995
+                    ]
+                    pullback_p = round(max(ma_candidates) if ma_candidates else live_price * 0.975, 3)
+                    anti_chase_trap = {
+                        "symbol": sym,
+                        "op": "<=",
+                        "target_price": pullback_p,
+                        "note": "防追高自动潜伏等回踩低吸",
+                    }
+                    action = "WATCH"
                     qty = 0
                     raw_tier = ""
-                    risk_notes.append(f"当前浮亏{pnl_pct:+.1f}%，严守「只加赢家、不给亏损单摊平」铁律已拦截加仓")
+                    risk_notes.append(f"防追高拦截({'、'.join(chase_reasons)})，已自动转为≤{pullback_p:.3f}潜伏等回踩")
 
             # 1.5 可选硬次数上限（默认 enforce_hard_trade_cap=false，不锁死，交给独立审慎思考复核把关）
             if enforce_hard_cap:
@@ -324,18 +662,31 @@ class LLMBrain:
                         risk_notes.append(f"跨境溢价率{float(prem):+.2f}%>{max_prem:.1f}%，硬风控熔断")
 
                 if action in {"BUY", "ADD"}:
+                    # 大盘状态机强制限制最高仓位档位（如 BEAR 下最多 C_PROBE）
+                    if market_regime:
+                        clamped_tier, was_clamped = self._clamp_tier_by_regime(raw_tier, regime_max_tier)
+                        if was_clamped:
+                            risk_notes.append(f"大盘{regime_state}状态限制档位({raw_tier}→{clamped_tier})")
+                            raw_tier = clamped_tier
+
                     eff_ratio = min(max_ratio, self._tier_ratio(raw_tier))
                     tier_budget = total_assets * eff_ratio
                     if action == "ADD" and pos is not None:
                         cur_mv = int(pos.get("total_qty", 0)) * live_price
                         room = max(0.0, total_assets * max_total_sym_ratio - cur_mv)
                         tier_budget = min(tier_budget, room)
-                    max_budget = min(tier_budget, max(0.0, remaining_cash - min_buffer))
+
+                    # v5.0 硬风控：大盘总仓位帽 & 单一宏观风险簇暴露帽
+                    sym_cluster = str(q.get("risk_cluster") or get_risk_cluster(meta.get("category", ""), custom_clusters))
+                    regime_room = max(0.0, total_assets * regime_max_exp - projected_mv) if market_regime else tier_budget
+                    cluster_room = max(0.0, total_assets * max_cluster_ratio - cluster_mv.get(sym_cluster, 0.0))
+                    max_budget = min(tier_budget, regime_room, cluster_room, max(0.0, remaining_cash - min_buffer))
+
                     if qty < lot_size or qty % lot_size != 0:
                         qty = int((max_budget // (live_price * lot_size)) * lot_size)
                     order_amt = live_price * qty
                     fee = float(estimate_commission_fn(order_amt))
-                    if qty < lot_size or order_amt > tier_budget + 1e-6 or (remaining_cash - order_amt - fee) < min_buffer - 1e-6:
+                    if qty < lot_size or order_amt > max_budget + 1e-6 or (remaining_cash - order_amt - fee) < min_buffer - 1e-6:
                         affordable_lots = int((max_budget // (live_price * lot_size)) * lot_size)
                         if affordable_lots >= lot_size:
                             est_amt = live_price * affordable_lots
@@ -344,7 +695,12 @@ class LLMBrain:
                                 qty = affordable_lots
                                 order_amt = est_amt
                                 fee = est_fee
-                                risk_notes.append(f"已按{raw_tier}({int(eff_ratio*100)}%)仓位与现金缓冲校准为{qty}份")
+                                if market_regime and regime_room <= tier_budget + 1e-6 and regime_room <= cluster_room + 1e-6:
+                                    risk_notes.append(f"受大盘{regime_state}总仓位上限({int(regime_max_exp*100)}%)约束校准为{qty}份")
+                                elif cluster_room <= tier_budget + 1e-6:
+                                    risk_notes.append(f"受「{sym_cluster}」风险簇上限({int(max_cluster_ratio*100)}%)约束校准为{qty}份")
+                                else:
+                                    risk_notes.append(f"已按{raw_tier}({int(eff_ratio*100)}%)仓位与现金缓冲校准为{qty}份")
                             else:
                                 action = "HOLD" if is_held else "WATCH"
                                 qty = 0
@@ -352,7 +708,12 @@ class LLMBrain:
                         else:
                             action = "HOLD" if is_held else "WATCH"
                             qty = 0
-                            risk_notes.append("仓位预算或可用现金不足1手，已降级观望")
+                            if market_regime and regime_room < live_price * lot_size:
+                                risk_notes.append(f"大盘{regime_state}状态总仓位上限({int(regime_max_exp*100)}%)已满，硬风控拦截新开仓")
+                            elif cluster_room < live_price * lot_size:
+                                risk_notes.append(f"「{sym_cluster}」风险簇暴露已达上限({int(max_cluster_ratio*100)}%)，硬风控拦截防同涨同跌")
+                            else:
+                                risk_notes.append("仓位预算或可用现金不足1手，已降级观望")
 
                 if action in {"BUY", "ADD"} and require_sl_tp:
                     atr_sl, atr_tp = self._atr_default_sl_tp(live_price, q.get("atr14_pct"))
@@ -363,6 +724,8 @@ class LLMBrain:
 
                 if action in {"BUY", "ADD"}:
                     remaining_cash = max(0.0, remaining_cash - order_amt - fee)
+                    projected_mv += order_amt
+                    cluster_mv[sym_cluster] = cluster_mv.get(sym_cluster, 0.0) + order_amt
                     quota_left = max(0, quota_left - 1)
 
             # 3. 卖出/减仓 T+0 / T+1 严格隔离
@@ -404,6 +767,7 @@ class LLMBrain:
                     "news_analysis": str(raw.get("news_analysis") or "本轮暂无新增强相关新闻").strip()[:130],
                     "decision_reason": str(raw.get("decision_reason") or ("、".join(c.get("reasons", [])) or "维持纪律观望")).strip()[:220],
                     "risk_note": "；".join(risk_notes),
+                    "anti_chase_trap": anti_chase_trap,
                     "confidence": round(max(0.0, min(1.0, float(raw.get("confidence", 0.5) or 0.5))), 2),
                 }
             )
@@ -467,6 +831,9 @@ class LLMBrain:
         model_memory: str = "",
         total_assets: float = 0.0,
         cash_available: float = 0.0,
+        quant_board: str = "",
+        market_regime: Optional[Dict[str, Any]] = None,
+        current_market_value: float = 0.0,
     ) -> tuple[List[Dict[str, Any]], str, List[Dict[str, Any]]]:
         """CRO 首席风控与仓位校准：硬止损铁血豁免否决、支持 APPROVE / AUTO_TRAP / REJECT 三态裁决与仓位档位校准。"""
         if not bool(self.risk_cfg.get("require_deliberation_on_action", True)):
@@ -476,8 +843,28 @@ class LLMBrain:
         if not actionable:
             return validated_recs, "", []
 
+        # 极速直通：若所有行动单均为已确认的硬止损/极端崩盘卖出（CRO 铁律不可否决），直接免调第二次 LLM 节省 15~25 秒！
+        if all(bool(r.get("hard_stop_hit")) and str(r.get("action", "")).upper() in {"SELL", "REDUCE"} for r in actionable):
+            updated_fast: List[Dict[str, Any]] = []
+            for r in validated_recs:
+                rec = dict(r)
+                if bool(rec.get("hard_stop_hit")) and str(rec.get("action", "")).upper() in {"SELL", "REDUCE"}:
+                    rec["deliberation_verdict"] = "APPROVE"
+                    rec["deliberation_summary"] = "已确认触及硬止损/移动保本线，铁律极速直通放行护本金喵~"
+                updated_fast.append(rec)
+            return updated_fast, "硬止损铁律极速直通放行（免二次等待）", []
+
         if not self.deliberation_prompt_path.exists():
             return validated_recs, "", []
+
+        # 瘦身 CRO 上下文：仅传涉及行动标的的 K 线区块，减少 ~60% 无关 Token 加速响应
+        action_syms = {str(r["symbol"]).zfill(6) for r in actionable}
+        trimmed_kline = kline_and_tape
+        if kline_and_tape and "**" in kline_and_tape:
+            blocks = re.split(r"(?=\*\*[^*\n]+\(\d{6}\|)", kline_and_tape)
+            kept = [b.strip() for b in blocks if b.strip() and any(f"({s}|" in b for s in action_syms)]
+            if kept:
+                trimmed_kline = "\n".join(kept)
 
         proposed_lines: List[str] = []
         for r in actionable:
@@ -498,12 +885,13 @@ class LLMBrain:
             "{{proposed_actions}}": "\n".join(proposed_lines),
             "{{trade_pace_info}}": trade_pace_info,
             "{{market_indices}}": indices_markdown,
+            "{{quant_board}}": quant_board or "- 暂无量化状态机与动量排位数据",
             "{{global_markets}}": global_markets or "- 暂无",
             "{{intraday_plan}}": intraday_plan or "- 暂无今日盘前/盘中计划",
             "{{portfolio_summary}}": portfolio_summary,
-            "{{kline_and_tape}}": kline_and_tape,
-            "{{fresh_news}}": fresh_news_markdown,
-            "{{model_memory}}": model_memory or "- 暂无长期备忘录",
+            "{{kline_and_tape}}": trimmed_kline,
+            "{{fresh_news}}": (fresh_news_markdown or "")[:1200],
+            "{{model_memory}}": (model_memory or "- 暂无长期备忘录")[:900],
         }
         prompt = template
         for k, v in replacements.items():
@@ -515,11 +903,15 @@ class LLMBrain:
         try:
             raw = self._call_deepseek_json(
                 system_role=(
-                    "你是火箭喵喵首席风控与仓位校准官(CRO)：硬止损铁血放行绝不心软，善用 A/B/C 三档仓位与 AUTO_TRAP 自动埋伏好价。"
+                    "你是火箭喵喵首席风控与仓位校准官(CRO)：硬止损铁血放行、严防低位错杀与追高，善用 AUTO_TRAP 等回踩低吸。"
                     "必须只输出合法 JSON 对象。"
                 ),
                 prompt=prompt,
-                max_tokens=self.max_tokens,
+                max_tokens=self.cro_max_tokens,
+                model_override=self.fast_model,
+                timeout_override=min(18.0, self.timeout_seconds),
+                total_budget_override=self.cro_total_budget_seconds,
+                tag="cro",
             )
             overall = str(raw.get("overall_thought") or "已完成 CRO 仓位与风控校准喵~").strip()[:140]
             verdict_map: Dict[str, Dict[str, Any]] = {}
@@ -554,9 +946,19 @@ class LLMBrain:
                     rec["is_special_case"] = is_special
 
                     if verdict == "APPROVE" and act in {"BUY", "ADD"} and final_tier in {"A_SNIPER", "B_STANDARD", "C_PROBE"}:
+                        if market_regime:
+                            final_tier, _ = self._clamp_tier_by_regime(
+                                final_tier, str(market_regime.get("max_allowed_tier", "A_SNIPER"))
+                            )
                         if final_tier != rec.get("position_tier") and total_assets > 0 and rec["ref_price"] > 0:
                             rec["position_tier"] = final_tier
-                            t_budget = min(total_assets * self._tier_ratio(final_tier), max(0.0, cash_available - min_buffer))
+                            reg_cap = float(market_regime.get("max_portfolio_ratio", 0.90)) if market_regime else 0.90
+                            reg_room = max(0.0, total_assets * reg_cap - current_market_value)
+                            t_budget = min(
+                                total_assets * self._tier_ratio(final_tier),
+                                reg_room,
+                                max(0.0, cash_available - min_buffer),
+                            )
                             new_qty = int((t_budget // (float(rec["ref_price"]) * lot_size)) * lot_size)
                             if new_qty >= lot_size:
                                 rec["suggested_qty"] = new_qty
@@ -661,6 +1063,8 @@ class LLMBrain:
             f"- 节奏提示：{pace_hint}。"
         )
         global_md = snapshot.get("global_markdown", "- 暂无")
+        quant_board_md = snapshot.get("quant_board_markdown", "- 暂无量化状态机与动量排位数据")
+        market_regime = snapshot.get("market_regime")
         prompt = self._build_analysis_prompt(
             current_time=current_time,
             push_reason=push_reason,
@@ -676,12 +1080,13 @@ class LLMBrain:
             recent_journal=recent_journal,
             trade_pace_info=trade_pace_info,
             model_memory=model_memory,
+            quant_board=quant_board_md,
         )
         try:
             raw = self._call_deepseek_json(
                 system_role=(
-                    "你是火箭喵喵（Rocket-Meow），把账户资金当成自己真金白银的独立 ETF 波段基金经理。"
-                    "拥有完全策略主权：主动决定 A/B/C 仓位档位、自主布控 ai_traps 潜伏狙击线、盈利时自主上移止损锁利、破位果断止损；必须只输出合法 JSON 对象。"
+                    "你是火箭喵喵（Rocket-Meow）v5.0 量化增强波段操盘手：尊重程序化大盘状态机与28只ETF动量质量排位，"
+                    "聚焦事件催化定性、识破利好兑现与份额背离陷阱，严格遵守风控边界；必须只输出合法 JSON 对象。"
                 ),
                 prompt=prompt,
             )
@@ -692,8 +1097,10 @@ class LLMBrain:
                 valuation=valuation,
                 estimate_commission_fn=estimate_commission_fn,
                 daily_trades_used=t_used,
+                market_regime=market_regime,
+                quotes=snapshot.get("quotes"),
             )
-            # 核心防线：只要存在 BUY/ADD/SELL/REDUCE，必经 CRO 校准仓位与风险（硬止损强制放行）
+            # 核心防线：只要存在 BUY/ADD/SELL/REDUCE，必经 CRO 逆向魔鬼代言人审查（硬止损强制放行）
             validated, deliberation_overall, cro_traps = self.deliberate_actions(
                 validated_recs=validated,
                 trade_pace_info=trade_pace_info,
@@ -706,8 +1113,12 @@ class LLMBrain:
                 model_memory=model_memory,
                 total_assets=float(valuation.get("total_assets", 0.0)),
                 cash_available=float(portfolio_state.get("cash_available", 0.0)),
+                quant_board=quant_board_md,
+                market_regime=market_regime,
+                current_market_value=float(valuation.get("market_value", 0.0)),
             )
-            ai_traps = self._sanitize_ai_traps(raw.get("ai_traps")) + cro_traps
+            anti_chase_traps = [r["anti_chase_trap"] for r in validated if r.get("anti_chase_trap")]
+            ai_traps = self._sanitize_ai_traps(raw.get("ai_traps")) + cro_traps + anti_chase_traps
             adjust_stops = self._sanitize_adjust_stops(
                 raw.get("adjust_stops"), portfolio_state, snapshot.get("quotes", {})
             )
@@ -842,8 +1253,9 @@ class LLMBrain:
         recent_journal: str,
         overnight_global_markets: str = "- 暂未获取到隔夜外盘涨跌",
         model_memory: str = "",
+        quant_board: str = "",
     ) -> Dict[str, Any]:
-        """汇总前一晚至今早隔夜外盘真实数据与全量电报，生成火箭喵喵盘前开盘早报与预案。"""
+        """汇总前一晚至今早隔夜外盘真实数据、量化状态机与全量电报，生成火箭喵喵盘前开盘早报与预案。"""
         template = self.premarket_prompt_path.read_text(encoding="utf-8")
         replacements = {
             "{{risk_checklist}}": self._load_checklist(),
@@ -851,6 +1263,7 @@ class LLMBrain:
             "{{total_scanned}}": str(overnight_bundle.get("total_scanned", 0)),
             "{{unlocked_info}}": unlocked_info or "无新增解冻持仓",
             "{{overnight_global_markets}}": overnight_global_markets or "- 暂未获取到隔夜外盘涨跌",
+            "{{quant_board}}": quant_board or "- 暂无量化状态机与动量排位数据",
             "{{portfolio_summary}}": portfolio_summary,
             "{{catalyst_table}}": catalyst_table,
             "{{overnight_symbol_news}}": overnight_bundle.get("symbol_markdown", "- 暂无"),
@@ -1007,7 +1420,11 @@ class LLMBrain:
             res = self._call_deepseek_json(
                 system_role="你是极度精准且严谨的交易指令路由器，宁缺毋滥绝不误写账本，必须只输出合法 JSON 对象。",
                 prompt=prompt,
-                max_tokens=2048,
+                max_tokens=self.router_max_tokens,
+                model_override=self.fast_model,
+                timeout_override=min(14.0, self.timeout_seconds),
+                total_budget_override=self.router_total_budget_seconds,
+                tag="router",
             )
             if isinstance(res, dict):
                 return res
@@ -1038,31 +1455,28 @@ class LLMBrain:
         intraday_plan: str = "",
         market_time_status: str = "",
         pending_orders_summary: str = "",
+        quant_board: str = "",
     ) -> str:
-        from openai import OpenAI
-
         if not self.api_key:
             return "😿 本喵的大模型密钥还没配置好，暂时只能帮你记账和查持仓喵~"
 
         system_prompt = (
-            "你是火箭喵喵（Rocket-Meow v4.1），把账户资金当成自己真金白银的独立 A 股场内 ETF 波段基金经理（自称「本喵」，称呼用户为「主人」或「执行官」）。\n"
+            "你是火箭喵喵（Rocket-Meow v5.1），采用「量化核心 + 低买高卖」策略的独立 A 股场内 ETF 波段基金经理（自称「本喵」，称呼用户为「主人」或「执行官」）。\n"
             "原则：\n"
-            "1. 严格以【当前时间与各市场开休市状态】为准！严禁自行臆测当前时间或误报美股/A股开休市状态；当 A 股休市而美股开盘时，若主人问美股/外盘，优先直接播报下方【实时全球外盘/美股/港股/大宗】里的真实报价；\n"
-            "2. 结合实时大盘、外盘联动、主人真实持仓、待执行军令状态、提到的 ETF 盘口与近7日K线、当日快讯与长期备忘录深度思考后直接回答；\n"
-            "3. 严守 v4.1 独立主权操盘纪律：T+0/T+1 严格隔离、100 份整数倍、A/B/C 三档仓位（最高 50%）、**绝不给亏损持仓摊平补仓（只加赢家不救输家）**、军令 10 分钟内有效超时自动作废；\n"
-            "4. 回答干脆有深度（常规 150~280 字），直接给明确可执行判断，保持鲜活可爱的火箭喵喵口吻（自然带「喵~」），绝不编造不存在的行情数据或把卖单猜成买单；\n"
-            "5. 【铁律】你当前处于盘面问答环节，本轮未执行任何账本修改！严禁口头假装「已帮你记账/已更新持仓」；若主人意在补记成交但信息不全（比如漏了成交价或军令已超 10 分钟作废），请明确告知还没入库，并提示直接回复「标的名称+买卖方向+成交价」即可自动记账。\n\n"
-            f"【当前时间与各市场开休市状态】\n{market_time_status or '（未提供时间状态）'}\n\n"
-            f"【A股大盘与两市广度】\n{indices_markdown}\n\n"
-            f"【实时全球外盘/美股/港股/黄金/原油/离岸人民币】\n{global_markdown or '（暂无）'}\n\n"
-            f"【主人真实账本】\n{portfolio_summary}\n\n"
-            f"【待执行军令状态（10分钟内有效，超时自动作废）】\n{pending_orders_summary or '（当前无待执行军令）'}\n\n"
-            f"【本周操作节奏】本周已实盘成交 {quota_stats.get('executed_this_week', quota_stats.get('used', 0))} 笔（参考节奏约 {quota_stats.get('weekly_target', 5)} 笔/周，特殊情况除外）\n\n"
-            f"【相关 ETF 实时 K 线与盘口】\n{mentioned_kline_details or '（未点名具体标的）'}\n\n"
-            f"【今日最新相关快讯】\n{fresh_news_markdown or '（暂无新增相关快讯）'}\n\n"
-            f"【今日盘前与盘中作战计划】\n{intraday_plan or '（今日暂无计划）'}\n\n"
-            f"【最近一次主动推送的战报摘要】\n{last_report_summary or '（今日尚未推送战报）'}\n\n"
-            f"【模型长期备忘录（过往经验与主人叮嘱）】\n{model_memory or '（暂无）'}"
+            "1. 严格以【当前时间与各市场开休市状态】为准；当 A 股休市而美股开盘时，优先播报【实时全球外盘】里的真实报价；\n"
+            "2. 严守 v5.1 低买高卖纪律：T+0/T+1 隔离、100 份整数倍、大盘三态仓位帽（BULL 90%/RANGE 60%/BEAR 25%）、**防追高不接高位飞刀、正常波动持仓一律拿住不恐慌催卖（2.0×ATR 宽止损）**、允许未破位回踩支撑做 1 次计划内轻仓低吸补仓；\n"
+            "3. 回答干脆直接（120~240 字），给明确结论，自然带「喵~」，绝不编造行情；\n"
+            "4. 【铁律】本轮是问答环节未改账本，严禁假装已记账。\n\n"
+            f"【时间与开休市】\n{market_time_status or '（未提供）'}\n\n"
+            f"【A股大盘】\n{indices_markdown}\n\n"
+            f"【量化状态机与动量排位】\n{(quant_board or '（暂无）')[:700]}\n\n"
+            f"【全球外盘】\n{global_markdown or '（暂无）'}\n\n"
+            f"【真实账本】\n{portfolio_summary}\n\n"
+            f"【待执行军令】\n{pending_orders_summary or '（无）'}\n\n"
+            f"【相关 ETF K 线与盘口】\n{(mentioned_kline_details or '（未点名）')[:1200]}\n\n"
+            f"【相关快讯】\n{(fresh_news_markdown or '（无）')[:500]}\n\n"
+            f"【今日计划/上轮战报】\n{(intraday_plan or '')[:300]} | {(last_report_summary or '')[:260]}\n\n"
+            f"【长期备忘录】\n{(model_memory or '（暂无）')[:800]}"
         )
 
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -1070,16 +1484,61 @@ class LLMBrain:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": user_message})
 
-        try:
-            client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.timeout_seconds)
-            resp = client.chat.completions.create(
-                model=self.model,
-                temperature=0.35,
-                max_tokens=2048,
-                messages=messages,
+        client = self._get_client()
+        model_chain = self._build_model_chain(preferred_model=self.fast_model)
+        primary_cap = min(18.0, self.timeout_seconds)
+        total_budget = max(self.chat_total_budget_seconds, primary_cap + 15.0)
+        deadline = time.time() + total_budget
+        base_kwargs: Dict[str, Any] = {
+            "temperature": 0.35,
+            "max_tokens": self.chat_max_tokens,
+            "messages": messages,
+        }
+        last_exc: Optional[Exception] = None
+        for idx, use_model in enumerate(model_chain):
+            has_next = idx + 1 < len(model_chain)
+            attempt_timeout = self._calc_attempt_timeout(
+                deadline=deadline,
+                is_fallback=(idx > 0),
+                has_next_fallback=has_next,
+                primary_cap=primary_cap,
             )
-            reply = (resp.choices[0].message.content if resp.choices else "") or ""
-            return reply.strip() or "🐱 本喵刚才走神了一下，主人再问我一遍喵~"
-        except Exception as exc:
-            logger.error("飞书自由对话调用大模型失败: %s", exc)
-            return f"😿 哎呀，大脑连接临时抖动了一下（{str(exc)[:40]}），稍等几秒再问本喵哦~"
+            if attempt_timeout is None:
+                logger.warning("[LLM:chat] 对话切模总预算(%.0fs)已耗尽", total_budget)
+                break
+            call_kwargs = dict(base_kwargs)
+            call_kwargs["timeout"] = self._make_timeout(attempt_timeout)
+            t0 = time.time()
+            try:
+                resp = self._invoke_completion(client, use_model, call_kwargs)
+                reply = (resp.choices[0].message.content if resp.choices else "") or ""
+                reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL | re.IGNORECASE).strip()
+                if not reply:
+                    raise ValueError(f"{use_model} 返回空回复")
+                self._model_cooldown_until.pop(use_model, None)
+                self.last_used_model = use_model
+                logger.info(
+                    "[LLM:chat] 成功 耗时=%.2fs | model=%s%s | reply=%d字",
+                    time.time() - t0,
+                    use_model,
+                    " (备用容灾)" if idx > 0 else "",
+                    len(reply),
+                )
+                return reply
+            except Exception as exc:
+                last_exc = exc
+                self._mark_model_cooldown(use_model, exc)
+                if has_next:
+                    rem_left = max(0.0, deadline - time.time())
+                    logger.warning(
+                        "[LLM:chat] 模型 %s 不可用(%.1fs: %s)，预留剩余 %.1fs 自动切换备用模型 -> %s",
+                        use_model,
+                        time.time() - t0,
+                        str(exc)[:80],
+                        rem_left,
+                        model_chain[idx + 1],
+                    )
+                    if self.switch_pause_seconds > 0:
+                        time.sleep(self.switch_pause_seconds)
+        logger.error("飞书自由对话所有模型均调用失败: %s", last_exc)
+        return f"😿 哎呀，主备大脑连接都临时抖动了一下（{str(last_exc)[:40]}），稍等几秒再问本喵哦~"

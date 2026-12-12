@@ -56,6 +56,9 @@
 ## 0. 隔夜全球核心资产真实涨跌幅（美股 / 港股 / 黄金 / 原油）
 {{overnight_global_markets}}
 
+## 0.5 量化大盘状态机、28只ETF动量排位与跨境公允估值偏差
+{{quant_board}}
+
 ## 1. 主人当前持仓与账户状态
 {{portfolio_summary}}
 

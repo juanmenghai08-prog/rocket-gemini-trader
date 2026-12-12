@@ -559,7 +559,7 @@ class RocketMeowAssistant:
         force: bool = False,
         target_chat_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        if not self._cycle_lock.acquire(timeout=30):
+        if not self._cycle_lock.acquire(timeout=45):
             self.logger.info("等待上一轮任务超时，跳过本轮盘前早报")
             return None
         try:
@@ -624,6 +624,7 @@ class RocketMeowAssistant:
                 recent_journal=recent_journal,
                 overnight_global_markets=global_md,
                 model_memory=self.memory.read_memory(),
+                quant_board=snapshot.get("quant_board_markdown", ""),
             )
 
             if target_chat_id:
@@ -636,6 +637,14 @@ class RocketMeowAssistant:
                 if planted:
                     self.logger.info("[AI自主潜伏] 盘前早报自动布控 %d 条狙击线", len(planted))
 
+            regime_pm = snapshot.get("market_regime") or {}
+            top3_pm = snapshot.get("momentum_ranking") or []
+            q_sum = ""
+            if regime_pm:
+                r_s = f"{regime_pm['hs300_rsrs']:+.2f}" if regime_pm.get("hs300_rsrs") is not None else "N/A"
+                t3_s = "、".join(f"#{x['rank']}{x['name']}" for x in top3_pm[:3]) if top3_pm else "-"
+                q_sum = f"`{regime_pm.get('label', '-')}` (RSRS=`{r_s}`, 仓位帽`{int(float(regime_pm.get('max_portfolio_ratio', 0.6))*100)}%`) | 动量Top3: {t3_s}"
+
             self.feishu.send_premarket_briefing(
                 briefing=briefing,
                 overnight_bundle=overnight_bundle,
@@ -643,6 +652,7 @@ class RocketMeowAssistant:
                 unlocked_info=self._last_unlocked_info,
                 overnight_global_markets=global_md,
                 active_traps_summary=self.monitor.format_active_traps_summary(),
+                quant_summary=q_sum,
             )
             self._update_intraday_plan_from_premarket(briefing)
             if not force:
@@ -675,7 +685,7 @@ class RocketMeowAssistant:
         force: bool = False,
         target_chat_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        if not self._cycle_lock.acquire(timeout=30):
+        if not self._cycle_lock.acquire(timeout=45):
             self.logger.info("等待上一轮任务超时，跳过本轮收盘复盘")
             return None
         try:
@@ -798,8 +808,8 @@ class RocketMeowAssistant:
         if not is_digest and not force and datetime.now().strftime("%H:%M") in self._digest_time_set:
             return None
 
-        # 固定播报/手动扫描等待锁最多 30s 绝不漏报；常规 2 分钟巡检非阻塞防堆积
-        acquired = self._cycle_lock.acquire(timeout=30) if (is_digest or force) else self._cycle_lock.acquire(blocking=False)
+        # 固定播报/手动扫描等待锁最多 45s（预留上一轮模型切换完成时间）绝不漏报；常规 2 分钟巡检非阻塞防堆积
+        acquired = self._cycle_lock.acquire(timeout=45) if (is_digest or force) else self._cycle_lock.acquire(blocking=False)
         if not acquired:
             self.logger.info("上一轮扫描尚未结束，跳过本轮重入")
             return None
@@ -831,6 +841,7 @@ class RocketMeowAssistant:
                 is_digest=is_digest,
                 digest_label=digest_label,
                 indices=snapshot.get("indices"),
+                market_regime=snapshot.get("market_regime"),
             )
             # 更新上轮价格用于下一次计算 2 分钟涨速
             self.monitor.update_prev_prices(quotes)
@@ -1330,7 +1341,11 @@ class RocketMeowAssistant:
             )
         )
         active_pending, expired_pending = self._load_pending_orders_split()
-        if (not is_question) and (has_action_clue or bool(active_pending) or bool(expired_pending)):
+        # 提速：仅当文本含明确记账/执行线索，或存在未过期的有效军令且文本较短时才走路由器，避免闲聊触发 2 次大模型
+        should_route = (not is_question) and (
+            has_action_clue or (bool(active_pending) and len(text) <= 36)
+        )
+        if should_route:
             state_now = self.portfolio.get_state_snapshot()
             snap_quotes = self._last_snapshot.get("quotes", {}) if self._last_snapshot else {}
             with self._chat_lock:
@@ -1680,33 +1695,37 @@ class RocketMeowAssistant:
         quota_stats = self.portfolio.get_today_trade_quota_stats()
         kline_details = self.fetcher.format_kline_and_tape_details(quotes, mentioned) if mentioned else ""
 
-        # 自由对话轻量附带当日最新相关快讯（不消耗 seen_news 指纹，避免影响正式战报）
+        # 自由对话轻量附带当日最新相关快讯：短问候/纯账本闲聊跳过外部电报抓取提速 2~3 秒
         chat_news_md = ""
-        try:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            telegraphs = [
-                t for t in self.fetcher._fetch_cls_telegraph(limit=30)
-                if not t.get("pub_date") or t.get("pub_date") == today_str
-            ]
-            rel_lines: List[str] = []
-            if mentioned:
-                for sym in mentioned[:2]:
-                    meta = self.portfolio.etf_meta.get(sym, {})
-                    kws = [str(k).lower() for k in meta.get("keywords", []) if k]
-                    for t in telegraphs:
-                        rl = t["raw"].lower()
-                        if sym in rl or any(_match_keyword(k, rl) for k in kws if len(k) >= 2):
-                            rel_lines.append(f"- [{t['time']}|{t['source']}] {t['title']}")
-                            if len(rel_lines) >= 3:
-                                break
-            if len(rel_lines) < 3:
-                for t in telegraphs[:3]:
-                    line = f"- [{t['time']}|{t['source']}] {t['title']}"
-                    if line not in rel_lines:
-                        rel_lines.append(line)
-            chat_news_md = "\n".join(rel_lines[:5])
-        except Exception:
-            chat_news_md = ""
+        is_casual_short = (len(user_text.strip()) <= 8) and (not mentioned) and not any(
+            k in user_text for k in ("新闻", "消息", "利好", "利空", "大盘", "行情", "美股", "港股", "情况", "怎么")
+        )
+        if not is_casual_short:
+            try:
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                telegraphs = [
+                    t for t in self.fetcher._fetch_cls_telegraph(limit=30)
+                    if not t.get("pub_date") or t.get("pub_date") == today_str
+                ]
+                rel_lines: List[str] = []
+                if mentioned:
+                    for sym in mentioned[:2]:
+                        meta = self.portfolio.etf_meta.get(sym, {})
+                        kws = [str(k).lower() for k in meta.get("keywords", []) if k]
+                        for t in telegraphs:
+                            rl = t["raw"].lower()
+                            if sym in rl or any(_match_keyword(k, rl) for k in kws if len(k) >= 2):
+                                rel_lines.append(f"- [{t['time']}|{t['source']}] {t['title']}")
+                                if len(rel_lines) >= 3:
+                                    break
+                if len(rel_lines) < 3:
+                    for t in telegraphs[:3]:
+                        line = f"- [{t['time']}|{t['source']}] {t['title']}"
+                        if line not in rel_lines:
+                            rel_lines.append(line)
+                chat_news_md = "\n".join(rel_lines[:5])
+            except Exception:
+                chat_news_md = ""
 
         with self._chat_lock:
             history_copy = list(self._chat_history)
@@ -1725,6 +1744,7 @@ class RocketMeowAssistant:
             intraday_plan=self._format_intraday_plan(),
             market_time_status=self.fetcher.get_market_session_status(),
             pending_orders_summary=self._format_pending_orders_context(),
+            quant_board=snap.get("quant_board_markdown", ""),
         )
 
         with self._chat_lock:
@@ -2024,15 +2044,21 @@ def main() -> None:
         snap = app.fetcher.fetch_realtime_snapshot(fetch_premium=True)
         print("=== A 股实时大盘走向 ===")
         print(snap["indices_markdown"])
-        print(f"\n=== 28 只自选 ETF 实时快照（成功 {len(snap['quotes'])}/28 只）===")
+        print("\n=== 量化大盘状态机 & 自选 ETF 动量质量排位 (v5.1) ===")
+        print(snap.get("quant_board_markdown", "-"))
+        print(f"\n=== 自选 ETF 实时快照（成功 {len(snap['quotes'])}/{len(app.fetcher.etf_pool)} 只，按动量排位排序）===")
+        ordered_syms = sorted(
+            snap["quotes"].keys(),
+            key=lambda s: (snap["quotes"][s].get("mom_rank") or 999),
+        )
         rows = [
             {
                 "symbol": sym,
-                "quote": q,
+                "quote": snap["quotes"][sym],
                 "holding_label": "已持仓" if sym in app.portfolio.state.get("positions", {}) else "未持仓",
                 "reasons": [],
             }
-            for sym, q in snap["quotes"].items()
+            for sym in ordered_syms
         ]
         print(app.fetcher.format_candidate_table(rows))
         print("\n=== 缺失源检查 ===")
@@ -2063,10 +2089,10 @@ def main() -> None:
         return
 
     print("============================================================")
-    print("  🚀🐾 Project Rocket-Meow v4.1 (独立主权操盘手 · AI双向记账)")
-    print("  - 09:05 日切解冻 T+1 + 刷新自选 ETF 80日历史 K 线")
-    print("  - 09:10 盘前总结（隔夜外盘真实涨跌 + 200 条电报 + AI潜伏线）")
-    print("  - 09:30-15:00 每 2 分钟盯盘（极简军令卡 · 10分钟自动作废 · 静默过审）")
+    print("  🚀🐾 Project Rocket-Meow v5.1 (量化核心+低买高卖+多模型容灾)")
+    print("  - 09:05 日切解冻 T+1 + 并发刷新自选 ETF(80日) & 3大指数(300日RSRS) + ETF份额")
+    print("  - 09:10 盘前总结（RSRS大盘状态 + 隔夜外盘公允估值 + 200条电报 + AI潜伏线）")
+    print("  - 09:30-15:00 每 2 分钟盯盘（OLS×R²动量 · 低买高卖防追高 · 两级宽止损 · 吊灯锁利）")
     print("  - 10:30 / 14:00 每日 2 次盘中完整报告")
     print("  - 15:05 盘后收盘总结 + 7 日胜率 + 模型记忆自动演进")
     print("  - 飞书双向异步长连接（支持 批量复命 / AI自然语言记账 / 撤回 / 动态自选池）")
