@@ -35,15 +35,16 @@ DEFAULT_CATEGORY_CLUSTERS: Dict[str, str] = {
     "宽基指数": "宽基综合",
 }
 
-# 跨境 ETF -> (外盘权重列表 [(global_code, weight)], 是否叠加离岸人民币汇率)
-CROSS_BORDER_PROXIES: Dict[str, Tuple[List[Tuple[str, float]], bool, str]] = {
-    "513300": ([("usIXIC", 0.7), ("hf_NQ", 0.3)], True, "纳指+汇率"),
-    "513350": ([("hf_CL", 0.65), ("usINX", 0.35)], True, "原油/标普+汇率"),
-    "513050": ([("hkHSTECH", 1.0)], False, "恒生科技"),
-    "159015": ([("hkHSTECH", 1.0)], False, "恒生科技"),
-    "159366": ([("hkHSI", 1.0)], False, "恒指参考"),
-    "513700": ([("hkHSI", 1.0)], False, "恒指参考"),
-    "513310": ([("usIXIC", 0.5), ("hkHSTECH", 0.5)], False, "美港科技参考"),
+# 跨境 ETF 公允估值代理模型（精确区分复利叠加/加权/近似降级，降低错配误报）
+# 结构: sym -> {"mode": "compound"|"weighted"|"prefer", "proxies": [(code, weight)], "fx_mult": float, "label": str, "is_approx": bool}
+CROSS_BORDER_PROXIES: Dict[str, Dict[str, Any]] = {
+    "513300": {"mode": "compound", "proxies": [("usIXIC", 1.0), ("hf_NQ", 1.0)], "fx_mult": 1.0, "label": "纳指复利+汇率", "is_approx": False},
+    "513350": {"mode": "weighted", "proxies": [("hf_CL", 0.65), ("usINX", 0.35)], "fx_mult": 1.0, "label": "原油/标普+汇率", "is_approx": False},
+    "513050": {"mode": "weighted", "proxies": [("hkHSTECH", 1.0)], "fx_mult": 0.0, "label": "恒生科技", "is_approx": False},
+    "159015": {"mode": "weighted", "proxies": [("hkHSTECH", 1.0)], "fx_mult": 0.0, "label": "恒生科技", "is_approx": False},
+    "159366": {"mode": "prefer", "proxies": [("hkHSHCI", 1.0), ("hkHSI", 1.0)], "fx_mult": 0.0, "label": "恒生医疗/恒指", "is_approx": False},
+    "513700": {"mode": "prefer", "proxies": [("hkHSHCI", 1.0), ("hkHSI", 1.0)], "fx_mult": 0.0, "label": "恒生医疗/恒指", "is_approx": False},
+    "513310": {"mode": "weighted", "proxies": [("usIXIC", 0.5), ("hkHSTECH", 0.5)], "fx_mult": 0.5, "label": "美港科技近似", "is_approx": True},
 }
 
 
@@ -179,8 +180,12 @@ def _calc_index_trend(
     live_low: Optional[float] = None,
     rsrs_n: int = 18,
     rsrs_m: int = 250,
+    include_live_in_rsrs: bool = False,
 ) -> Dict[str, Any]:
-    """合成单个大盘指数的实时 MA20/MA60 偏离度、MA20 方向与 RSRS。"""
+    """合成单个大盘指数的实时 MA20/MA60 偏离度、MA20 方向与 RSRS。
+    为防止早盘残缺 K 线（振幅极窄）拉偏 RSRS 斜率，默认仅用已收盘完整日线算 RSRS，
+    仅当 include_live_in_rsrs=True（如 14:00 尾盘区间已成型）时才追加当日实时高低价。
+    """
     if not hist_entry or not hist_entry.get("closes"):
         return {}
     closes = [float(x) for x in hist_entry["closes"] if x is not None and float(x) > 0]
@@ -188,7 +193,7 @@ def _calc_index_trend(
     lows = [float(x) for x in hist_entry.get("lows", []) if x is not None and float(x) > 0]
     if live_price and live_price > 0:
         closes.append(float(live_price))
-        if highs and lows and len(highs) == len(lows):
+        if include_live_in_rsrs and highs and lows and len(highs) == len(lows):
             highs.append(float(live_high or live_price))
             lows.append(float(live_low or live_price))
 
@@ -241,9 +246,12 @@ class QuantEngine:
         index_hist: Dict[str, Any],
         live_indices: List[Dict[str, Any]],
         market_breadth: Optional[Dict[str, Any]] = None,
+        elapsed_minutes: int = 240,
     ) -> Dict[str, Any]:
         """程序化大盘三态状态机：BULL(进攻) / RANGE(震荡) / BEAR(防御)。"""
         live_map = {str(i.get("symbol", "")): i for i in (live_indices or [])}
+        # 仅在尾盘（已开盘 >= 180 分钟，即约 14:00 后）将当日高低价纳入 RSRS，避开早盘残缺 K 线污染
+        include_live_rsrs = int(elapsed_minutes) >= 180
 
         def _live_p(sym: str) -> Tuple[Optional[float], Optional[float], Optional[float]]:
             item = live_map.get(sym)
@@ -256,9 +264,18 @@ class QuantEngine:
                 float(item.get("low") or p) if p else None,
             )
 
-        hs300_t = _calc_index_trend(index_hist.get("000300"), *_live_p("000300"), rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m)
-        cyb_t = _calc_index_trend(index_hist.get("399006"), *_live_p("399006"), rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m)
-        zz1000_t = _calc_index_trend(index_hist.get("000852"), *_live_p("000852"), rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m)
+        hs300_t = _calc_index_trend(
+            index_hist.get("000300"), *_live_p("000300"),
+            rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m, include_live_in_rsrs=include_live_rsrs,
+        )
+        cyb_t = _calc_index_trend(
+            index_hist.get("399006"), *_live_p("399006"),
+            rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m, include_live_in_rsrs=include_live_rsrs,
+        )
+        zz1000_t = _calc_index_trend(
+            index_hist.get("000852"), *_live_p("000852"),
+            rsrs_n=self.rsrs_n, rsrs_m=self.rsrs_m, include_live_in_rsrs=include_live_rsrs,
+        )
 
         hs300_rsrs = (hs300_t.get("rsrs") or {}).get("rsrs_score")
         cyb_rsrs = (cyb_t.get("rsrs") or {}).get("rsrs_score")
@@ -380,6 +397,7 @@ class QuantEngine:
 
         for sym, q in quotes.items():
             q["risk_cluster"] = get_risk_cluster(q.get("category", ""), self.custom_clusters)
+            q["lot_cost_yuan"] = round(float(q.get("price") or 0.0) * 100.0, 2)
 
             # 1. 横截面 OLS 动量质量评分
             h = hist_symbols.get(sym)
@@ -444,25 +462,56 @@ class QuantEngine:
                 q["share_chg_5d_pct"] = None
                 q["share_flow_tag"] = "-"
 
-            # 3. 跨境 ETF 隔夜/实时公允估值偏差
+            # 3. 跨境 ETF 隔夜/实时公允估值偏差（区分复利叠加/首选降级/加权近似）
             q["fair_est_pct"] = None
             q["fair_gap_pct"] = None
             q["fair_proxy_label"] = ""
+            q["fair_is_approx"] = False
             if q.get("is_cross_border") and sym in CROSS_BORDER_PROXIES:
-                proxy_weights, add_fx, proxy_label = CROSS_BORDER_PROXIES[sym]
-                w_sum = 0.0
-                est = 0.0
-                for gcode, w in proxy_weights:
-                    if gcode in global_map:
-                        est += global_map[gcode] * w
-                        w_sum += w
-                if w_sum > 0:
-                    fair_pct = est / w_sum + (fx_pct if add_fx else 0.0)
+                spec = CROSS_BORDER_PROXIES[sym]
+                mode = str(spec.get("mode", "weighted"))
+                proxy_weights: List[Tuple[str, float]] = list(spec.get("proxies", []))
+                fx_mult = float(spec.get("fx_mult", 0.0))
+                proxy_label = str(spec.get("label", ""))
+                is_approx = bool(spec.get("is_approx", False))
+
+                fair_base: Optional[float] = None
+                if mode == "compound":
+                    # 跨时区复利叠加（如隔夜美股现货 × 今日亚盘期货），不再误用 0.7/0.3 丢掉 30% 隔夜涨跌
+                    prod = 1.0
+                    hits = 0
+                    for gcode, _ in proxy_weights:
+                        if gcode in global_map:
+                            prod *= 1.0 + global_map[gcode] / 100.0
+                            hits += 1
+                    if hits > 0:
+                        fair_base = (prod - 1.0) * 100.0
+                elif mode == "prefer":
+                    for i_p, (gcode, _) in enumerate(proxy_weights):
+                        if gcode in global_map:
+                            fair_base = global_map[gcode]
+                            if i_p > 0:
+                                is_approx = True
+                                proxy_label = f"{gcode}近似"
+                            break
+                else:
+                    w_sum = 0.0
+                    est = 0.0
+                    for gcode, w in proxy_weights:
+                        if gcode in global_map:
+                            est += global_map[gcode] * w
+                            w_sum += w
+                    if w_sum > 0:
+                        fair_base = est / w_sum
+
+                if fair_base is not None:
+                    fair_pct = fair_base + fx_pct * fx_mult
                     actual_pct = float(q.get("pct_chg", 0.0))
                     gap = actual_pct - fair_pct
                     q["fair_est_pct"] = round(fair_pct, 2)
                     q["fair_gap_pct"] = round(gap, 2)
                     q["fair_proxy_label"] = proxy_label
+                    q["fair_is_approx"] = is_approx
 
         # 4. 写入全池横截面排位 (1 = 最强)
         scored_items.sort(key=lambda x: x[1], reverse=True)
@@ -530,10 +579,12 @@ class QuantEngine:
         for q in quotes.values():
             gap = q.get("fair_gap_pct")
             est = q.get("fair_est_pct")
-            if gap is not None and est is not None and abs(gap) >= 1.0:
+            min_gap = 2.0 if q.get("fair_is_approx") else 1.0
+            if gap is not None and est is not None and abs(gap) >= min_gap:
                 hint = "偏热防回落" if gap > 0 else "相对折价关注"
+                approx_s = "·近似" if q.get("fair_is_approx") else ""
                 cb_notes.append(
-                    f"{q['name']}(估{est:+.1f}% vs 实{q['pct_chg']:+.1f}%, 偏{gap:+.1f}%·{hint})"
+                    f"{q['name']}(估{est:+.1f}% vs 实{q['pct_chg']:+.1f}%, 偏{gap:+.1f}%·{hint}{approx_s})"
                 )
         if cb_notes:
             lines.append(f"- **跨境公允估值偏差**: {'、'.join(cb_notes[:4])}")

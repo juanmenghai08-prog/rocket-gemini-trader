@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.market_fetcher import count_trading_days_between
+
 
 class SignalMonitor:
     """每 2 分钟执行一次的零成本盘中波段与异动筛选器（ATR 自适应 + 4类结构买点 + 自定义价格盯盘）。"""
@@ -92,6 +94,8 @@ class SignalMonitor:
         self._last_alert_ts: Dict[str, float] = {}
         self._last_sl_tp_ts: Dict[str, float] = {}
         self._stop_breach_counts: Dict[str, int] = {}
+        self._stop_breach_last_ts: Dict[str, float] = {}
+        self._stop_breach_last_hm: Dict[str, str] = {}
         self._state_date: str = datetime.now().strftime("%Y-%m-%d")
         self._price_alerts: List[Dict[str, Any]] = []
         self._load_runtime_state()
@@ -116,7 +120,9 @@ class SignalMonitor:
             return
         try:
             self.price_alerts_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.price_alerts_path.with_suffix(".json.tmp")
+            tmp = self.price_alerts_path.with_name(
+                f"{self.price_alerts_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(self._price_alerts, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.price_alerts_path)
@@ -287,6 +293,8 @@ class SignalMonitor:
             if data.get("date") == today:
                 self.prev_prices = {str(k): float(v) for k, v in (data.get("prev_prices") or {}).items()}
                 self._stop_breach_counts = {str(k): int(v) for k, v in (data.get("stop_breach_counts") or {}).items()}
+                self._stop_breach_last_ts = {str(k): float(v) for k, v in (data.get("stop_breach_last_ts") or {}).items()}
+                self._stop_breach_last_hm = {str(k): str(v) for k, v in (data.get("stop_breach_last_hm") or {}).items()}
             self._state_date = today
         except Exception:
             pass
@@ -295,30 +303,38 @@ class SignalMonitor:
         if not self.state_path:
             return
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "date": datetime.now().strftime("%Y-%m-%d"),
-                "prev_prices": self.prev_prices,
-                "last_alert_ts": self._last_alert_ts,
-                "last_sl_tp_ts": self._last_sl_tp_ts,
-                "stop_breach_counts": self._stop_breach_counts,
-            }
-            tmp = self.state_path.with_suffix(".json.tmp")
-            with tmp.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.state_path)
+            with self._alert_lock:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "date": datetime.now().strftime("%Y-%m-%d"),
+                    "prev_prices": dict(self.prev_prices),
+                    "last_alert_ts": dict(self._last_alert_ts),
+                    "last_sl_tp_ts": dict(self._last_sl_tp_ts),
+                    "stop_breach_counts": dict(self._stop_breach_counts),
+                    "stop_breach_last_ts": dict(self._stop_breach_last_ts),
+                    "stop_breach_last_hm": dict(self._stop_breach_last_hm),
+                }
+                tmp = self.state_path.with_name(
+                    f"{self.state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                with tmp.open("w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.state_path)
         except OSError:
             pass
 
     def update_prev_prices(self, quotes: Dict[str, Dict[str, Any]]) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
-        if self._state_date != today:
-            self.prev_prices = {}
-            self._stop_breach_counts = {}
-            self._state_date = today
-        for sym, q in quotes.items():
-            if q.get("price"):
-                self.prev_prices[sym] = float(q["price"])
+        with self._alert_lock:
+            if self._state_date != today:
+                self.prev_prices = {}
+                self._stop_breach_counts = {}
+                self._stop_breach_last_ts = {}
+                self._stop_breach_last_hm = {}
+                self._state_date = today
+            for sym, q in quotes.items():
+                if q.get("price"):
+                    self.prev_prices[sym] = float(q["price"])
         self._save_runtime_state()
 
     def _in_cooldown(self, symbol: str, urgent: bool, is_held: bool) -> bool:
@@ -377,6 +393,7 @@ class SignalMonitor:
         indices: Optional[List[Dict[str, Any]]] = None,
         market_regime: Optional[Dict[str, Any]] = None,
         now_hm_override: Optional[str] = None,
+        trade_dates: Optional[set[str]] = None,
     ) -> Dict[str, Any]:
         """评估本轮 2 分钟快照（v5.0：量化动量主线 + RSRS大盘状态机 + 两级防插针止损 + 时间止损）。"""
         positions: Dict[str, Dict[str, Any]] = portfolio_state.get("positions", {})
@@ -503,7 +520,10 @@ class SignalMonitor:
                     priority += 110.0
                     urgent = True
                     hard_stop_hit = True
-                    self._stop_breach_counts[sym] = self.stop_confirm_cycles
+                    with self._alert_lock:
+                        self._stop_breach_counts[sym] = self.stop_confirm_cycles
+                        self._stop_breach_last_ts[sym] = time.time()
+                        self._stop_breach_last_hm[sym] = now_hm
                 elif eff_stop > 0 and price <= eff_stop:
                     stop_name = f"移动保本/吊灯线{eff_stop:.3f}" if is_trailing_active else f"止损线{eff_stop:.3f}"
                     if in_opening_calm:
@@ -511,8 +531,19 @@ class SignalMonitor:
                         reasons.append(f"👀早盘触及{stop_name}(冷静窗防插针待09:45后确认)")
                         priority += 52.0
                     else:
-                        cnt = int(self._stop_breach_counts.get(sym, 0)) + 1
-                        self._stop_breach_counts[sym] = cnt
+                        with self._alert_lock:
+                            cnt = int(self._stop_breach_counts.get(sym, 0))
+                            if not is_digest:
+                                now_ts_chk = time.time()
+                                if now_hm_override is not None:
+                                    should_inc = now_hm_override != self._stop_breach_last_hm.get(sym)
+                                else:
+                                    should_inc = (now_ts_chk - float(self._stop_breach_last_ts.get(sym, 0.0))) >= 90.0
+                                if should_inc:
+                                    cnt += 1
+                                    self._stop_breach_counts[sym] = cnt
+                                    self._stop_breach_last_ts[sym] = now_ts_chk
+                                    self._stop_breach_last_hm[sym] = now_hm
                         if cnt >= self.stop_confirm_cycles or in_eod_confirm:
                             cfm_tag = "尾盘确认" if (in_eod_confirm and cnt < self.stop_confirm_cycles) else f"连续{cnt}周期确认"
                             icon = "🛡️" if is_trailing_active else "⚠️"
@@ -521,11 +552,15 @@ class SignalMonitor:
                             urgent = True
                             hard_stop_hit = True
                         else:
-                            reasons.append(f"👀首次触及{stop_name}({cnt}/{self.stop_confirm_cycles}防插针观察)")
+                            obs_cnt = max(cnt, 0)
+                            reasons.append(f"👀首次触及{stop_name}({obs_cnt}/{self.stop_confirm_cycles}防插针观察)")
                             priority += 58.0
                 else:
                     # 价格回到止损上方，清空连续跌破计数
-                    self._stop_breach_counts.pop(sym, None)
+                    with self._alert_lock:
+                        self._stop_breach_counts.pop(sym, None)
+                        self._stop_breach_last_ts.pop(sym, None)
+                        self._stop_breach_last_hm.pop(sym, None)
 
                 # 目标位改为参考提醒（不再标 urgent 锁死主升浪，配合吊灯移动止损让利润奔跑）
                 if tp and price >= float(tp):
@@ -536,14 +571,9 @@ class SignalMonitor:
                         reasons.append(f"🎯突破参考目标位{float(tp):.3f}(已交吊灯止损追踪,{t_hint})")
                         priority += 46.0
 
-                # 时间止损 / 砍弱换强（持有 >= N 天横盘滞涨且动量跌出前半区、池内有显著领跑主线）
+                # 时间止损 / 砍弱换强（按交易日计算持仓天数，避免把周末误算进滞涨天数）
                 buy_day_s = str(pos.get("first_buy_date") or pos.get("last_buy_time") or "")[:10]
-                hold_days = 0
-                if buy_day_s:
-                    try:
-                        hold_days = max(0, (datetime.now().date() - datetime.strptime(buy_day_s, "%Y-%m-%d").date()).days)
-                    except ValueError:
-                        hold_days = 0
+                hold_days = count_trading_days_between(buy_day_s, trade_dates=trade_dates)
                 if (
                     hold_days >= self.time_stop_days
                     and -self.time_stop_flat_band <= pnl_pct <= self.time_stop_flat_band
@@ -554,7 +584,7 @@ class SignalMonitor:
                     and (best_leader_score - float(mom_score)) >= self.hysteresis_score_gap
                 ):
                     reasons.append(
-                        f"⏳时间止损/滞涨换强(持{hold_days}天浮盈{pnl_pct:+.1f}%,动量#{mom_rank},主线{best_leader_label})"
+                        f"⏳时间止损/滞涨换强(持{hold_days}交易日浮盈{pnl_pct:+.1f}%,动量#{mom_rank},主线{best_leader_label})"
                     )
                     priority += 54.0
 
@@ -567,11 +597,12 @@ class SignalMonitor:
                     reasons.append(f"🌧️大盘系统性风控({market_crash_note})")
                     priority += 70.0
 
-                # 已持仓跨境 ETF 出现高溢价或外盘背离偏热套利窗口
+                # 已持仓跨境 ETF 出现高溢价或外盘背离偏热套利窗口（近似代理提高阈值防误报）
+                hot_gap_thr = 3.0 if q.get("fair_is_approx") else 2.2
                 if q.get("is_cross_border") and prem is not None and prem >= (self.cross_border_max_prem + 1.5):
                     reasons.append(f"💰持仓高溢价止盈窗口({prem:+.2f}%)")
                     priority += 62.0
-                elif q.get("is_cross_border") and fair_gap is not None and float(fair_gap) >= 2.2:
+                elif q.get("is_cross_border") and fair_gap is not None and float(fair_gap) >= hot_gap_thr:
                     reasons.append(f"💰跨境盘面偏热于外盘(偏{float(fair_gap):+.1f}%)")
                     priority += 50.0
 
@@ -691,13 +722,22 @@ class SignalMonitor:
                 )
 
                 if allow_watch_scan:
-                    # 1) 【v5.1 低买核心】动量主线缩量深蹲低吸（绿盘回调到 MA10/MA20 支撑直接触发低买！）
+                    # 1) 【v5.2 低买核心】动量主线缩量深蹲低吸（放宽至 Top12 且不卡高 R²，缓解回调期动量失真冲突）
                     dip_support_zone = (
                         (ma10_dev is not None and -2.5 <= float(ma10_dev) <= 0.8)
                         or (ma20_dev is not None and -2.5 <= float(ma20_dev) <= 1.5)
                     )
                     if (
-                        (in_mom_top or (mom_rank is not None and mom_rank <= max(10, self.mom_top_n) and mom_score is not None and float(mom_score) > 0))
+                        (
+                            in_mom_top
+                            or (
+                                mom_rank is not None
+                                and mom_rank <= max(12, self.mom_top_n + 4)
+                                and mom_score is not None
+                                and float(mom_score) > 0
+                            )
+                        )
+                        and (ma60_dev is None or float(ma60_dev) >= -2.0)
                         and dip_support_zone
                         and -4.5 <= pct <= 0.6
                         and (vr is None or float(vr) <= 1.30)
@@ -738,11 +778,12 @@ class SignalMonitor:
                         reasons.append(f"🏆动量主线#{mom_rank}回踩企稳(分{float(mom_score):+.0f}/R²={float(mom_r2):.2f})")
                         priority += 54.0
 
-                    # 4) 【v5核心】跨境 ETF 相对外盘折价窗口（外盘强但 A 股滞涨）
+                    # 4) 【v5.2核心】跨境 ETF 相对外盘折价窗口（近似代理提高门槛至 -2.0% 防误报）
+                    disc_gap_thr = -2.0 if q.get("fair_is_approx") else -1.2
                     if (
                         q.get("is_cross_border")
                         and fair_gap is not None
-                        and float(fair_gap) <= -1.2
+                        and float(fair_gap) <= disc_gap_thr
                         and pct >= -2.5
                     ):
                         reasons.append(f"💰跨境相对外盘折价窗口(偏{float(fair_gap):+.1f}%)")

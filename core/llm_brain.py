@@ -438,6 +438,24 @@ class LLMBrain:
         return rendered
 
     @staticmethod
+    def _truncate_lines(text: str, max_chars: int) -> str:
+        """按完整换行截断文本，杜绝把 Markdown 表格或 K 线记录切在半截。"""
+        s = (text or "").strip()
+        if len(s) <= max_chars:
+            return s
+        out: List[str] = []
+        total = 0
+        for line in s.splitlines():
+            add_len = len(line) + (1 if out else 0)
+            if total + add_len > max_chars:
+                break
+            out.append(line)
+            total += add_len
+        if not out:
+            return s[:max_chars]
+        return "\n".join(out) + "\n…（部分较长明细已省略）"
+
+    @staticmethod
     def _clamp_tier_by_regime(tier: str, max_allowed_tier: str) -> tuple[str, bool]:
         order = {"C_PROBE": 1, "B_STANDARD": 2, "A_SNIPER": 3}
         t = (tier or "B_STANDARD").strip().upper()
@@ -573,6 +591,7 @@ class LLMBrain:
                     risk_notes.append("触及硬止损/移动保本线，铁律强制执行止损清仓")
 
             # 1.4 计划内结构补仓 vs 破位禁摊平（低买高卖：允许未破位且回撤到位时最多补 1 次，绝不无脑摊平）
+            is_dip_add = False
             if action == "ADD" and is_held and pos is not None:
                 avg_c = float(pos.get("avg_cost", live_price))
                 pnl_pct = ((live_price - avg_c) / avg_c * 100.0) if avg_c > 0 else 0.0
@@ -600,13 +619,14 @@ class LLMBrain:
                         risk_notes.append(f"浮亏仅{pnl_pct:+.1f}%尚未回撤到计划补仓区({dip_min_dd:.1f}%~{dip_max_dd:.1f}%)，先持股等待")
                     else:
                         # 合法计划内结构低吸补仓：默认限制为 C_PROBE 轻仓补单控制风险
+                        is_dip_add = True
                         if raw_tier == "A_SNIPER":
                             raw_tier = "C_PROBE"
                         risk_notes.append(f"计划内结构低吸补仓({dip_adds + 1}/{max_dip_adds}次,浮亏{pnl_pct:+.1f}%)")
 
-            # 1.45 【v5.1 防追高乖离率铁闸】：严禁在已涨高/远离均线时追买，自动转潜伏线等回踩！
+            # 1.45 【v5.2 防追高乖离率铁闸】：拦截高位追买 BUY 与非低吸补仓 ADD，自动转潜伏线等回踩！
             anti_chase_trap: Optional[Dict[str, Any]] = None
-            if action == "BUY":
+            if action == "BUY" or (action == "ADD" and not is_dip_add):
                 m5_d = q.get("ma5_dev_pct")
                 m20_d = q.get("ma20_dev_pct")
                 r5_d = q.get("ret_5d_pct")
@@ -619,7 +639,6 @@ class LLMBrain:
                 if r5_d is not None and atr_v is not None and float(atr_v) > 0 and float(r5_d) > float(atr_v) * anti_chase_ret5_mult:
                     chase_reasons.append(f"近5日已涨+{float(r5_d):.1f}%>{anti_chase_ret5_mult:.1f}×ATR")
                 if chase_reasons:
-                    # 优先把潜伏目标价锚定在真实 MA5 / MA10 支撑位；缺失均线时才兜底现价下方 2.5%
                     ma_candidates = [
                         float(p)
                         for p in (q.get("ma5"), q.get("ma10"))
@@ -632,7 +651,7 @@ class LLMBrain:
                         "target_price": pullback_p,
                         "note": "防追高自动潜伏等回踩低吸",
                     }
-                    action = "WATCH"
+                    action = "HOLD" if is_held else "WATCH"
                     qty = 0
                     raw_tier = ""
                     risk_notes.append(f"防追高拦截({'、'.join(chase_reasons)})，已自动转为≤{pullback_p:.3f}潜伏等回踩")
@@ -676,18 +695,34 @@ class LLMBrain:
                         room = max(0.0, total_assets * max_total_sym_ratio - cur_mv)
                         tier_budget = min(tier_budget, room)
 
-                    # v5.0 硬风控：大盘总仓位帽 & 单一宏观风险簇暴露帽
+                    # v5.2 硬风控：大盘总仓位帽 & 单一宏观风险簇暴露帽 & 小资金1手适配
                     sym_cluster = str(q.get("risk_cluster") or get_risk_cluster(meta.get("category", ""), custom_clusters))
+                    sym_room = max(0.0, total_assets * max_total_sym_ratio - (int(pos.get("total_qty", 0)) * live_price if (action == "ADD" and pos is not None) else 0.0))
                     regime_room = max(0.0, total_assets * regime_max_exp - projected_mv) if market_regime else tier_budget
                     cluster_room = max(0.0, total_assets * max_cluster_ratio - cluster_mv.get(sym_cluster, 0.0))
-                    max_budget = min(tier_budget, regime_room, cluster_room, max(0.0, remaining_cash - min_buffer))
+                    cash_room = max(0.0, remaining_cash - min_buffer)
+                    max_budget = min(tier_budget, sym_room, regime_room, cluster_room, cash_room)
+                    one_lot_cost = live_price * lot_size
+
+                    # 1000元级小资金适配：若非 BEAR 且 1 手在单标/风险簇/大盘/现金硬帽内，允许按 1 手最小单位下放
+                    small_cap_one_lot = False
+                    if (
+                        max_budget < one_lot_cost
+                        and total_assets <= 1500.0
+                        and regime_state != "BEAR"
+                        and one_lot_cost <= min(total_assets * max_ratio, sym_room, regime_room, cluster_room) + 1e-6
+                    ):
+                        one_lot_fee = float(estimate_commission_fn(one_lot_cost))
+                        if (remaining_cash - one_lot_cost - one_lot_fee) >= min_buffer - 1e-6:
+                            max_budget = one_lot_cost
+                            small_cap_one_lot = True
 
                     if qty < lot_size or qty % lot_size != 0:
-                        qty = int((max_budget // (live_price * lot_size)) * lot_size)
+                        qty = int((max_budget // one_lot_cost) * lot_size)
                     order_amt = live_price * qty
                     fee = float(estimate_commission_fn(order_amt))
                     if qty < lot_size or order_amt > max_budget + 1e-6 or (remaining_cash - order_amt - fee) < min_buffer - 1e-6:
-                        affordable_lots = int((max_budget // (live_price * lot_size)) * lot_size)
+                        affordable_lots = int((max_budget // one_lot_cost) * lot_size)
                         if affordable_lots >= lot_size:
                             est_amt = live_price * affordable_lots
                             est_fee = float(estimate_commission_fn(est_amt))
@@ -695,7 +730,9 @@ class LLMBrain:
                                 qty = affordable_lots
                                 order_amt = est_amt
                                 fee = est_fee
-                                if market_regime and regime_room <= tier_budget + 1e-6 and regime_room <= cluster_room + 1e-6:
+                                if small_cap_one_lot:
+                                    risk_notes.append(f"小资金按1手最小单位适配({qty}份,约{est_amt:.0f}元)")
+                                elif market_regime and regime_room <= tier_budget + 1e-6 and regime_room <= cluster_room + 1e-6:
                                     risk_notes.append(f"受大盘{regime_state}总仓位上限({int(regime_max_exp*100)}%)约束校准为{qty}份")
                                 elif cluster_room <= tier_budget + 1e-6:
                                     risk_notes.append(f"受「{sym_cluster}」风险簇上限({int(max_cluster_ratio*100)}%)约束校准为{qty}份")
@@ -704,16 +741,18 @@ class LLMBrain:
                             else:
                                 action = "HOLD" if is_held else "WATCH"
                                 qty = 0
-                                risk_notes.append("累计可用现金不足1手+10元缓冲，已降级观望")
+                                risk_notes.append(f"1手需{one_lot_cost:.0f}元，叠加佣金与缓冲后现金不足，已降级观望")
                         else:
                             action = "HOLD" if is_held else "WATCH"
                             qty = 0
-                            if market_regime and regime_room < live_price * lot_size:
+                            if market_regime and regime_room < one_lot_cost:
                                 risk_notes.append(f"大盘{regime_state}状态总仓位上限({int(regime_max_exp*100)}%)已满，硬风控拦截新开仓")
-                            elif cluster_room < live_price * lot_size:
+                            elif cluster_room < one_lot_cost:
                                 risk_notes.append(f"「{sym_cluster}」风险簇暴露已达上限({int(max_cluster_ratio*100)}%)，硬风控拦截防同涨同跌")
                             else:
-                                risk_notes.append("仓位预算或可用现金不足1手，已降级观望")
+                                risk_notes.append(f"1手需{one_lot_cost:.0f}元超过可用预算({max_budget:.0f}元)，已降级观望")
+                    elif small_cap_one_lot:
+                        risk_notes.append(f"小资金按1手最小单位适配({qty}份,约{order_amt:.0f}元)")
 
                 if action in {"BUY", "ADD"} and require_sl_tp:
                     atr_sl, atr_tp = self._atr_default_sl_tp(live_price, q.get("atr14_pct"))
@@ -728,7 +767,7 @@ class LLMBrain:
                     cluster_mv[sym_cluster] = cluster_mv.get(sym_cluster, 0.0) + order_amt
                     quota_left = max(0, quota_left - 1)
 
-            # 3. 卖出/减仓 T+0 / T+1 严格隔离
+            # 3. 卖出/减仓 T+0 / T+1 严格隔离 + 修复 100 份持仓 REDUCE 变相清仓 Bug
             elif action in {"SELL", "REDUCE"} and pos is not None:
                 avail = int(pos.get("available_qty", 0))
                 locked = int(pos.get("locked_qty", 0))
@@ -736,10 +775,23 @@ class LLMBrain:
                     action = "T1_LOCKED_ALERT"
                     qty = 0
                     risk_notes.append(f"T+1今日新买{locked}份冻结不可卖，请做好次日开盘风控预案")
+                elif action == "REDUCE" and avail <= lot_size:
+                    if hard_stop_hit:
+                        action = "SELL"
+                        qty = avail
+                        risk_notes.append(f"仅持1手({avail}份)无法减半，触及硬止损转为全仓SELL")
+                    else:
+                        action = "HOLD"
+                        qty = 0
+                        raw_tier = ""
+                        risk_notes.append(f"仅持1手({avail}份)无法分批减仓，维持HOLD（如需离场请全仓SELL）")
                 else:
                     if qty <= 0 or qty % lot_size != 0 or qty > avail:
                         qty = avail if action == "SELL" else max(lot_size, (avail // (2 * lot_size)) * lot_size)
                         qty = min(qty, avail)
+                    if action == "REDUCE" and qty >= avail:
+                        action = "SELL"
+                        risk_notes.append("减仓份数等于全部可卖，已规范化为全仓SELL")
                     quota_left = max(0, quota_left - 1)
 
             else:
@@ -753,6 +805,7 @@ class LLMBrain:
                     "holding_status": c["holding_label"],
                     "t_rule": "T+0" if is_t0 else "T+1",
                     "action": action,
+                    "is_dip_add": bool(is_dip_add and action == "ADD"),
                     "position_tier": raw_tier if action in {"BUY", "ADD"} else "",
                     "hard_stop_hit": hard_stop_hit,
                     "effective_stop": c.get("effective_stop"),
@@ -834,6 +887,9 @@ class LLMBrain:
         quant_board: str = "",
         market_regime: Optional[Dict[str, Any]] = None,
         current_market_value: float = 0.0,
+        portfolio_state: Optional[Dict[str, Any]] = None,
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+        estimate_commission_fn: Any = None,
     ) -> tuple[List[Dict[str, Any]], str, List[Dict[str, Any]]]:
         """CRO 首席风控与仓位校准：硬止损铁血豁免否决、支持 APPROVE / AUTO_TRAP / REJECT 三态裁决与仓位档位校准。"""
         if not bool(self.risk_cfg.get("require_deliberation_on_action", True)):
@@ -890,8 +946,8 @@ class LLMBrain:
             "{{intraday_plan}}": intraday_plan or "- 暂无今日盘前/盘中计划",
             "{{portfolio_summary}}": portfolio_summary,
             "{{kline_and_tape}}": trimmed_kline,
-            "{{fresh_news}}": (fresh_news_markdown or "")[:1200],
-            "{{model_memory}}": (model_memory or "- 暂无长期备忘录")[:900],
+            "{{fresh_news}}": self._truncate_lines(fresh_news_markdown or "", 1200),
+            "{{model_memory}}": self._truncate_lines(model_memory or "- 暂无长期备忘录", 900),
         }
         prompt = template
         for k, v in replacements.items():
@@ -900,6 +956,26 @@ class LLMBrain:
         auto_traps: List[Dict[str, Any]] = []
         lot_size = int(self.risk_cfg.get("min_lot_size", 100))
         min_buffer = float(self.risk_cfg.get("min_cash_buffer", 10.00))
+        max_ratio = float(self.risk_cfg.get("max_single_position_ratio", 0.50))
+        max_total_sym_ratio = float(self.risk_cfg.get("max_total_single_symbol_ratio", 0.60))
+        max_cluster_ratio = float(self.quant_cfg.get("max_risk_cluster_ratio", 0.60))
+        custom_clusters = dict(self.quant_cfg.get("risk_clusters") or {})
+        positions_map = (portfolio_state or {}).get("positions", {})
+        quotes_map = quotes or {}
+        comm_fn = estimate_commission_fn or (lambda amt: round(max(amt * 0.0001, 0.10), 2) if amt > 0 else 0.0)
+
+        # 初始化 CRO 复核期动态暴露跟踪（严格防多笔买单或调档绕过风险簇/单标的/现金上限）
+        proj_mv = float(current_market_value)
+        rem_cash = float(cash_available)
+        cluster_mv: Dict[str, float] = {}
+        for psym, pinfo in positions_map.items():
+            pqty = int(pinfo.get("total_qty", 0))
+            if pqty <= 0:
+                continue
+            p_meta = self.etf_meta.get(psym, {})
+            p_cluster = get_risk_cluster(p_meta.get("category", ""), custom_clusters)
+            p_live = float(quotes_map.get(psym, {}).get("price") or pinfo.get("avg_cost") or 0.0)
+            cluster_mv[p_cluster] = cluster_mv.get(p_cluster, 0.0) + pqty * p_live
         try:
             raw = self._call_deepseek_json(
                 system_role=(
@@ -945,23 +1021,65 @@ class LLMBrain:
                     rec["deliberation_summary"] = thinking
                     rec["is_special_case"] = is_special
 
-                    if verdict == "APPROVE" and act in {"BUY", "ADD"} and final_tier in {"A_SNIPER", "B_STANDARD", "C_PROBE"}:
+                    if verdict == "APPROVE" and act in {"BUY", "ADD"}:
+                        use_tier = rec.get("position_tier") or "B_STANDARD"
+                        if final_tier in {"A_SNIPER", "B_STANDARD", "C_PROBE"}:
+                            use_tier = final_tier
                         if market_regime:
-                            final_tier, _ = self._clamp_tier_by_regime(
-                                final_tier, str(market_regime.get("max_allowed_tier", "A_SNIPER"))
+                            use_tier, _ = self._clamp_tier_by_regime(
+                                use_tier, str(market_regime.get("max_allowed_tier", "A_SNIPER"))
                             )
-                        if final_tier != rec.get("position_tier") and total_assets > 0 and rec["ref_price"] > 0:
-                            rec["position_tier"] = final_tier
+                        rec["position_tier"] = use_tier
+                        ref_p = float(rec.get("ref_price") or 0.0)
+                        if total_assets > 0 and ref_p > 0:
+                            sym_z = str(rec["symbol"]).zfill(6)
+                            meta_s = self.etf_meta.get(sym_z, {})
+                            sym_cluster = str(
+                                quotes_map.get(sym_z, {}).get("risk_cluster")
+                                or get_risk_cluster(meta_s.get("category", ""), custom_clusters)
+                            )
                             reg_cap = float(market_regime.get("max_portfolio_ratio", 0.90)) if market_regime else 0.90
-                            reg_room = max(0.0, total_assets * reg_cap - current_market_value)
-                            t_budget = min(
-                                total_assets * self._tier_ratio(final_tier),
-                                reg_room,
-                                max(0.0, cash_available - min_buffer),
-                            )
-                            new_qty = int((t_budget // (float(rec["ref_price"]) * lot_size)) * lot_size)
+                            reg_state = str(market_regime.get("state", "RANGE")).upper() if market_regime else "RANGE"
+                            reg_room = max(0.0, total_assets * reg_cap - proj_mv) if market_regime else max(0.0, rem_cash - min_buffer)
+                            cluster_room = max(0.0, total_assets * max_cluster_ratio - cluster_mv.get(sym_cluster, 0.0))
+                            pos_s = positions_map.get(sym_z)
+                            cur_sym_mv = int(pos_s.get("total_qty", 0)) * ref_p if (act == "ADD" and pos_s) else 0.0
+                            sym_room = max(0.0, total_assets * max_total_sym_ratio - cur_sym_mv)
+                            tier_cap = total_assets * min(max_ratio, self._tier_ratio(use_tier))
+                            cash_room = max(0.0, rem_cash - min_buffer)
+                            eff_budget = min(tier_cap, reg_room, cluster_room, sym_room, cash_room)
+                            one_lot_cost = ref_p * lot_size
+                            if (
+                                eff_budget < one_lot_cost
+                                and total_assets <= 1500.0
+                                and reg_state != "BEAR"
+                                and one_lot_cost <= min(total_assets * max_ratio, reg_room, cluster_room, sym_room) + 1e-6
+                                and (rem_cash - one_lot_cost - float(comm_fn(one_lot_cost))) >= min_buffer - 1e-6
+                            ):
+                                eff_budget = one_lot_cost
+                            if final_tier in {"A_SNIPER", "B_STANDARD", "C_PROBE"} or int(rec.get("suggested_qty", 0)) * ref_p > eff_budget + 1e-6:
+                                new_qty = int((eff_budget // one_lot_cost) * lot_size)
+                            else:
+                                new_qty = int(rec.get("suggested_qty", 0))
+                            if new_qty >= lot_size:
+                                order_amt = new_qty * ref_p
+                                fee = float(comm_fn(order_amt))
+                                if (rem_cash - order_amt - fee) < min_buffer - 1e-6:
+                                    new_qty = max(0, new_qty - lot_size)
+                                    order_amt = new_qty * ref_p
+                                    fee = float(comm_fn(order_amt)) if new_qty > 0 else 0.0
                             if new_qty >= lot_size:
                                 rec["suggested_qty"] = new_qty
+                                proj_mv += order_amt
+                                cluster_mv[sym_cluster] = cluster_mv.get(sym_cluster, 0.0) + order_amt
+                                rem_cash = max(0.0, rem_cash - order_amt - fee)
+                            else:
+                                is_held_label = "已持仓" in str(rec.get("holding_status", ""))
+                                rec["action"] = "HOLD" if is_held_label else "WATCH"
+                                rec["suggested_qty"] = 0
+                                rec["position_tier"] = ""
+                                note_add = f"CRO调档后超出「{sym_cluster}」风险簇/总仓位/现金硬帽，已降级观望"
+                                rec["risk_note"] = (rec.get("risk_note", "") + "；" + note_add).strip("；")
                     elif verdict == "AUTO_TRAP":
                         rec["original_proposed_action"] = act
                         tgt_p = limit_p or round(float(rec["ref_price"]) * (0.988 if act in {"BUY", "ADD"} else 1.012), 3)
@@ -1116,6 +1234,9 @@ class LLMBrain:
                 quant_board=quant_board_md,
                 market_regime=market_regime,
                 current_market_value=float(valuation.get("market_value", 0.0)),
+                portfolio_state=portfolio_state,
+                quotes=snapshot.get("quotes"),
+                estimate_commission_fn=estimate_commission_fn,
             )
             anti_chase_traps = [r["anti_chase_trap"] for r in validated if r.get("anti_chase_trap")]
             ai_traps = self._sanitize_ai_traps(raw.get("ai_traps")) + cro_traps + anti_chase_traps
@@ -1461,22 +1582,22 @@ class LLMBrain:
             return "😿 本喵的大模型密钥还没配置好，暂时只能帮你记账和查持仓喵~"
 
         system_prompt = (
-            "你是火箭喵喵（Rocket-Meow v5.1），采用「量化核心 + 低买高卖」策略的独立 A 股场内 ETF 波段基金经理（自称「本喵」，称呼用户为「主人」或「执行官」）。\n"
+            "你是火箭喵喵（Rocket-Meow v5.2），采用「量化核心 + 低买高卖」策略的独立 A 股场内 ETF 波段基金经理（自称「本喵」，称呼用户为「主人」或「执行官」）。\n"
             "原则：\n"
             "1. 严格以【当前时间与各市场开休市状态】为准；当 A 股休市而美股开盘时，优先播报【实时全球外盘】里的真实报价；\n"
-            "2. 严守 v5.1 低买高卖纪律：T+0/T+1 隔离、100 份整数倍、大盘三态仓位帽（BULL 90%/RANGE 60%/BEAR 25%）、**防追高不接高位飞刀、正常波动持仓一律拿住不恐慌催卖（2.0×ATR 宽止损）**、允许未破位回踩支撑做 1 次计划内轻仓低吸补仓；\n"
+            "2. 严守 v5.2 低买高卖纪律：T+0/T+1 隔离、100 份整数倍、大盘三态仓位帽（BULL 90%/RANGE 60%/BEAR 25%）、**防追高不接高位飞刀、正常波动持仓一律拿住不恐慌催卖（2.0×ATR 宽止损）**、允许未破位回踩支撑做 1 次计划内轻仓低吸补仓；\n"
             "3. 回答干脆直接（120~240 字），给明确结论，自然带「喵~」，绝不编造行情；\n"
             "4. 【铁律】本轮是问答环节未改账本，严禁假装已记账。\n\n"
             f"【时间与开休市】\n{market_time_status or '（未提供）'}\n\n"
             f"【A股大盘】\n{indices_markdown}\n\n"
-            f"【量化状态机与动量排位】\n{(quant_board or '（暂无）')[:700]}\n\n"
+            f"【量化状态机与动量排位】\n{self._truncate_lines(quant_board or '（暂无）', 750)}\n\n"
             f"【全球外盘】\n{global_markdown or '（暂无）'}\n\n"
             f"【真实账本】\n{portfolio_summary}\n\n"
             f"【待执行军令】\n{pending_orders_summary or '（无）'}\n\n"
-            f"【相关 ETF K 线与盘口】\n{(mentioned_kline_details or '（未点名）')[:1200]}\n\n"
-            f"【相关快讯】\n{(fresh_news_markdown or '（无）')[:500]}\n\n"
-            f"【今日计划/上轮战报】\n{(intraday_plan or '')[:300]} | {(last_report_summary or '')[:260]}\n\n"
-            f"【长期备忘录】\n{(model_memory or '（暂无）')[:800]}"
+            f"【相关 ETF K 线与盘口】\n{self._truncate_lines(mentioned_kline_details or '（未点名）', 1300)}\n\n"
+            f"【相关快讯】\n{self._truncate_lines(fresh_news_markdown or '（无）', 520)}\n\n"
+            f"【今日计划/上轮战报】\n{self._truncate_lines(intraday_plan or '', 320)} | {self._truncate_lines(last_report_summary or '', 280)}\n\n"
+            f"【长期备忘录】\n{self._truncate_lines(model_memory or '（暂无）', 850)}"
         )
 
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]

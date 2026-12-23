@@ -26,6 +26,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import requests
 
+from core.order_manager import compute_recommended_limit_price
+
 logger = logging.getLogger(__name__)
 
 
@@ -39,14 +41,15 @@ def _resolve_env(raw_value: str) -> str:
 
 
 HELP_TEXT = (
-    "🚀🐾 **火箭喵喵（Rocket-Meow v4.1 · 独立主权操盘手）飞书指令清单**\n"
-    "1️⃣ **军令极速复命（10分钟内有效，超时自动作废）**：下单后直接回 **`已执行`**、**`已执行 全部`** 或批量滑点 **`已执行1，0.652，已执行2，1.330`**；放弃可回 **`不执行`**\n"
-    "2️⃣ **AI 自然语言直接记账**：像聊天一样汇报多笔买卖/清仓/改止损/同步账本（如「通信和科创都清了，一个0.65一个1.33」「把油气止损调到1.18」），AI 自动解析并经代码校验落盘\n"
+    "🚀🐾 **火箭喵喵（Rocket-Meow v5.2 · 量化核心 + LLM 催化排雷）飞书指令清单**\n"
+    "1️⃣ **军令极速复命（10分钟内有效，超时自动作废）**：直接点军令卡片按钮 **`一键复命`/`不执行`**，或回 **`已执行`**、**`已执行 全部`**、批量滑点 **`已执行1，0.652，已执行2，1.330`**\n"
+    "2️⃣ **AI 自然语言直接记账**：像聊天一样汇报多笔买卖/清仓/改止损/同步账本（支持复合句如「通信0.65卖了，下一步怎么看？」），AI 自动解析并经代码校验落盘\n"
     "3️⃣ **标准快捷记账 & 后悔药**：`买了 589160 200 1.015` / `卖了 513310 100 3.75`；记错随时发 **`撤回`** 一键回滚\n"
     "4️⃣ **秒看盘面**（0秒免等 AI）：`持仓`、`行情`、`溢价`、`查 589160`、`潜伏线`\n"
-    "5️⃣ **动态自选池**：`自选池` 查看列表；`加自选 510300`（跨境加 `T+0`）；`删自选 510300`\n"
-    "6️⃣ **AI 完整报告 & 长期记忆**：`早报` / `分析` / `复盘` | `备忘录` / `笔记 xxx`（或直接说「记住以后...」） / `整理记忆`\n"
-    "7️⃣ **免打扰 & 自由问答**：`静音` / `恢复推送`；随时直接提问，结合实时行情、快讯与待执行军令解答喵~"
+    "5️⃣ **AI 完整报告**：`早报`、`分析`、`复盘` | **长期记忆**：`备忘录`、`笔记 xxx`（或直接说「记住以后...」）、`整理记忆`\n"
+    "6️⃣ **免打扰开关**：`静音`（仅保留硬止损/移动保本吊灯线与自定义到价提醒） / `恢复推送`\n"
+    "8️⃣ **动态自选池**：`自选池` 查看列表；`加自选 510300`（跨境加 `T+0`）；`删自选 510300`\n"
+    "7️⃣ **自由盘面问答**：随时问任何行情/持仓问题，结合实时大盘、外盘、K线与待执行军令直接解答喵~"
 )
 
 
@@ -82,6 +85,7 @@ class FeishuBot:
             self._state["receive_id_type"] = self.default_receive_id_type
             self._save_state()
 
+        self._token_lock = threading.Lock()
         self._token: str = ""
         self._token_expire_ts: float = 0.0
         self._seen_msg_ids: Dict[str, float] = {}
@@ -188,7 +192,7 @@ class FeishuBot:
             "🌙🐾 火箭喵喵已切换低打扰静音模式",
             (
                 f"主人已连续 `{self.quiet_after_unacked_days}` 个交易日未在飞书互动啦，为避免信息轰炸，本喵已自动暂停常规早报/盘中/盘后推送喵~\n"
-                "- 🛡️ **依然在岗**：已持仓的**止损 / 移动保本 / 止盈**与你设定的**自定义到价提醒**仍会第一时间响铃，每日盘后记忆也会静默更新；\n"
+                "- 🛡️ **依然在岗**：已持仓的**硬止损 / 移动保本吊灯线**与你设定的**自定义到价提醒**仍会第一时间响铃，每日盘后记忆也会静默更新；\n"
                 "- ☀️ **一键唤醒**：随时回复任意消息（比如发个 `在` 或 `恢复推送`）立即恢复完整播报喵~"
             ),
             template="grey",
@@ -224,34 +228,43 @@ class FeishuBot:
     def _get_tenant_token(self) -> Optional[str]:
         if not (self.app_id and self.app_secret):
             return None
-        now = time.time()
-        if self._token and now < self._token_expire_ts - 120:
-            return self._token
-        resp = self._post_with_retry(
-            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-            task_name="feishu_get_token",
-            json={"app_id": self.app_id, "app_secret": self.app_secret},
-        )
-        if not resp:
+        with self._token_lock:
+            now = time.time()
+            if self._token and now < self._token_expire_ts - 120:
+                return self._token
+            resp = self._post_with_retry(
+                "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                task_name="feishu_get_token",
+                json={"app_id": self.app_id, "app_secret": self.app_secret},
+            )
+            if not resp:
+                return None
+            data = resp.json()
+            token = data.get("tenant_access_token")
+            if token:
+                self._token = token
+                self._token_expire_ts = now + int(data.get("expire", 7200))
+                return token
+            logger.error("获取飞书 tenant_access_token 失败: %s", data)
             return None
-        data = resp.json()
-        token = data.get("tenant_access_token")
-        if token:
-            self._token = token
-            self._token_expire_ts = now + int(data.get("expire", 7200))
-            return token
-        logger.error("获取飞书 tenant_access_token 失败: %s", data)
-        return None
 
     @staticmethod
-    def _build_card(title: str, markdown_body: str, template: str = "blue") -> Dict[str, Any]:
+    def _build_card(
+        title: str,
+        markdown_body: str,
+        template: str = "blue",
+        action_buttons: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        elements: List[Dict[str, Any]] = [{"tag": "markdown", "content": markdown_body}]
+        if action_buttons:
+            elements.append({"tag": "action", "actions": action_buttons})
         return {
             "config": {"wide_screen_mode": True},
             "header": {
                 "title": {"tag": "plain_text", "content": title},
                 "template": template,
             },
-            "elements": [{"tag": "markdown", "content": markdown_body}],
+            "elements": elements,
         }
 
     def _feishu_webhook_sign(self, timestamp: str) -> str:
@@ -266,12 +279,13 @@ class FeishuBot:
         template: str = "blue",
         chat_id: Optional[str] = None,
         receive_id_type: Optional[str] = None,
+        action_buttons: Optional[List[Dict[str, Any]]] = None,
     ) -> bool:
         """发送飞书交互卡片（优先自建应用 API，未配置则回退 Webhook，全未配则打印日志）。"""
         if not self.enabled:
             return False
 
-        card = self._build_card(title, markdown_body, template=template)
+        card = self._build_card(title, markdown_body, template=template, action_buttons=action_buttons)
 
         # 通道 1：飞书自建应用 API
         target_id = chat_id
@@ -352,6 +366,7 @@ class FeishuBot:
         overnight_global_markets: str = "",
         active_traps_summary: str = "",
         quant_summary: str = "",
+        chat_id: Optional[str] = None,
     ) -> bool:
         """发送【🚀🐾 火箭喵喵·盘前隔夜情报早报】交互卡片。"""
         from datetime import datetime
@@ -414,7 +429,7 @@ class FeishuBot:
             lines.append(f"> 🚀🐱 {briefing['meow_diary']}")
         lines.append("💬 *09:30 起本喵每 2 分钟自主巡检潜伏！出军令后 10 分钟内有效，下单后回 `已执行`（或批量报成交价）即可自动入账喵~*")
 
-        return self.send_card(title, "\n".join(lines), template="wathet")
+        return self.send_card(title, "\n".join(lines), template="wathet", chat_id=chat_id)
 
     def send_analysis_report(
         self,
@@ -430,6 +445,7 @@ class FeishuBot:
         stop_adjustments: Optional[List[Dict[str, Any]]] = None,
         is_digest: bool = False,
         order_ttl_minutes: int = 10,
+        chat_id: Optional[str] = None,
     ) -> bool:
         recs = analysis.get("recommendations") or []
         quotes = snapshot.get("quotes", {})
@@ -448,12 +464,33 @@ class FeishuBot:
             "C_PROBE": "🔍C级侦察试探",
         }
 
+        def _add_label(rec: Dict[str, Any]) -> str:
+            return "低吸补仓" if (rec.get("is_dip_add") or "结构低吸补仓" in str(rec.get("risk_note", ""))) else "盈利加仓"
+
+        action_buttons: Optional[List[Dict[str, Any]]] = None
+        if actionable:
+            action_buttons = [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "✅ 一键按建议价复命"},
+                    "type": "primary",
+                    "value": {"cmd": "ack_all"},
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "❌ 放弃/不执行"},
+                    "type": "default",
+                    "value": {"cmd": "cancel_all"},
+                },
+            ]
+
+        # 标题与卡片配色：有明确军令时强高亮置顶
         if actionable:
             template = "red" if (has_urgent or has_sell) else "green"
             if len(actionable) == 1:
                 r0 = actionable[0]
                 act_u = str(r0["action"]).upper()
-                act_cn = {"BUY": "买入", "ADD": "盈利加仓", "SELL": "卖出", "REDUCE": "减仓"}[act_u]
+                act_cn = {"BUY": "买入", "ADD": _add_label(r0), "SELL": "卖出", "REDUCE": "减仓"}[act_u]
                 tier_tag = f"[{tier_labels[r0['position_tier']]}]" if r0.get("position_tier") in tier_labels else ""
                 icon = "🔴🚨" if act_u in {"SELL", "REDUCE"} else "🟢🚀"
                 title = f"{icon} 军令！{tier_tag}{act_cn} {r0['name']}({r0['symbol']}) {r0['suggested_qty']}份 | {ts_hm}"
@@ -491,16 +528,16 @@ class FeishuBot:
                 is_buy_act = act in {"BUY", "ADD"}
                 q_live = quotes.get(sym, {})
                 ref_p = float(q_live.get("price") or r.get("ref_price") or 0.0)
-                # 低价 ETF (<1.000) 锚定盘口对手价防白送 0.15%~0.2% 滑点
-                if ref_p < 1.0:
-                    opp_p = float(q_live.get("ask1") or ref_p) if is_buy_act else float(q_live.get("bid1") or ref_p)
-                    limit_p = round(opp_p if opp_p > 0 else ref_p, 3)
-                    slip_label = "盘口对手价"
-                else:
-                    limit_p = round(ref_p + slip_tick, 3) if is_buy_act else round(max(0.001, ref_p - slip_tick), 3)
-                    slip_label = "微让1跳"
+                # 与 PendingOrderManager 共享同一套建议委托价计算逻辑，确保卡片展示与复命记账 100% 一致
+                limit_p, slip_label = compute_recommended_limit_price(
+                    ref_p, is_buy=is_buy_act, quote=q_live, slip_tick=slip_tick
+                )
                 qty = int(r.get("suggested_qty", 0))
-                act_badge = "🟢 买入" if act == "BUY" else ("🟢 盈利加仓" if act == "ADD" else ("🔴 卖出" if act == "SELL" else "🟠 减仓"))
+                act_badge = (
+                    "🟢 买入"
+                    if act == "BUY"
+                    else (f"🟢 {_add_label(r)}" if act == "ADD" else ("🔴 卖出" if act == "SELL" else "🟠 减仓"))
+                )
                 t_rule = r.get("t_rule", "T+1")
                 tier_s = f" `{tier_labels[r['position_tier']]}`" if r.get("position_tier") in tier_labels else ""
                 sl = r.get("stop_loss")
@@ -539,7 +576,7 @@ class FeishuBot:
                     f"🐟 **账本**：总资产 `{valuation['total_assets']:.2f}` | 现金 `{valuation['cash_available']:.2f}` | "
                     f"持仓 `{len(valuation['positions'])}` 只 | 累计 `{valuation['total_pnl']:+.2f}` (`{valuation['total_pnl_pct']:+.2f}%`)"
                 )
-                return self.send_card(title, "\n".join(lines), template=template)
+                return self.send_card(title, "\n".join(lines), template=template, chat_id=chat_id, action_buttons=action_buttons)
 
             lines.append("---")
         elif auto_traps_recs:
@@ -607,7 +644,7 @@ class FeishuBot:
             sym = str(rec.get("symbol", "")).zfill(6)
             name = rec.get("name") or sym
             act = str(rec.get("action", "WATCH")).upper()
-            act_label = action_emoji.get(act, act)
+            act_label = (f"🟢 建议{_add_label(rec)}" if act == "ADD" else action_emoji.get(act, act))
             h_status = rec.get("holding_status", "未持仓")
             is_held_rec = "已持仓" in str(h_status)
             t_rule = rec.get("t_rule", "T+1")
@@ -670,7 +707,7 @@ class FeishuBot:
             f"💬 *执行官快捷：军令 {order_ttl_minutes} 分钟内回 `已执行`（或批量报成交价），也可直接用大白话报单；平时可发 `持仓` / `行情` / `潜伏线` / `撤回` 喵~*"
         )
 
-        return self.send_card(title, "\n".join(lines), template=template)
+        return self.send_card(title, "\n".join(lines), template=template, chat_id=chat_id, action_buttons=action_buttons)
 
     def send_eod_review_card(
         self,
@@ -680,6 +717,7 @@ class FeishuBot:
         eod_summary: Optional[Dict[str, Any]] = None,
         pace_stats: Optional[Dict[str, Any]] = None,
         memory_change: str = "",
+        chat_id: Optional[str] = None,
     ) -> bool:
         """发送 15:05【盘后收盘总结】卡片（AI 盘后复盘 + 明日关注 + 7 日信号胜率统计）。"""
         date_str = review_stats.get("date", "")
@@ -710,9 +748,9 @@ class FeishuBot:
                     f"理论均收益 `{today_st.get('avg_ret_pct', 0.0):+.2f}%`"
                 ),
                 (
-                    f"**📅 近 {days} 日滚动战绩**: 共 `{roll_st.get('count', 0)}` 笔 | "
+                    f"**📅 近 {days} 日成熟波段战绩(满1交易日·扣摩擦)**: 共 `{roll_st.get('count', 0)}` 笔 | "
                     f"命中 `{roll_st.get('wins', 0)}` 笔 | 胜率 `{roll_st.get('win_rate_pct', 0.0):.1f}%` | "
-                    f"理论均收益 `{roll_st.get('avg_ret_pct', 0.0):+.2f}%`"
+                    f"净均收益 `{roll_st.get('avg_ret_pct', 0.0):+.2f}%`"
                 ),
             ]
         )
@@ -752,7 +790,7 @@ class FeishuBot:
             lines.append(f"**🧠 模型备忘录已演进**: {memory_change}（发 `备忘录` 可随时查看）")
         diary = (eod_summary or {}).get("meow_diary") or "收盘收工啦！发 `笔记 xxx` 记下今天的心得，明天 09:10 早报见喵~"
         lines.append(f"> 🚀🐱 {diary}")
-        return self.send_card(title, "\n".join(lines), template="purple")
+        return self.send_card(title, "\n".join(lines), template="purple", chat_id=chat_id)
 
     # ------------------------------------------------------------------
     # WebSocket 长连接监听（免公网 IP 实时接收用户飞书消息）
@@ -776,8 +814,12 @@ class FeishuBot:
             self._seen_msg_ids[msg_id] = now
             return False
 
-    def start_ws_listener(self, on_user_message: Callable[[str, str], Union[str, Tuple[str, str, str]]]) -> bool:
-        """在后台线程启动飞书官方 WebSocket 长连接，收到消息后立刻投入异步线程池处理，杜绝阻塞 ACK 与重复投递。"""
+    def start_ws_listener(
+        self,
+        on_user_message: Callable[[str, str], Union[str, Tuple[str, str, str]]],
+        on_card_action: Optional[Callable[[Dict[str, Any], str], Tuple[str, str]]] = None,
+    ) -> bool:
+        """在后台线程启动飞书官方 WebSocket 长连接，支持文本消息与交互卡片按钮回调。"""
         if not self.enabled or not self.enable_ws_listener:
             return False
         if not (self.app_id and self.app_secret):
@@ -859,21 +901,59 @@ class FeishuBot:
             except Exception as exc:
                 logger.exception("接收飞书消息异常: %s", exc)
 
+        def _handle_card_action(data: Any) -> Any:
+            toast_type = "info"
+            toast_msg = "已收到操作"
+            try:
+                event = getattr(data, "event", None)
+                action_obj = getattr(event, "action", None)
+                ctx_obj = getattr(event, "context", None)
+                val_raw = getattr(action_obj, "value", None) or {}
+                if isinstance(val_raw, str):
+                    try:
+                        val_raw = json.loads(val_raw)
+                    except Exception:
+                        val_raw = {}
+                cid = str(getattr(ctx_obj, "open_chat_id", "") or "")
+                if on_card_action is not None and isinstance(val_raw, dict):
+                    toast_type, toast_msg = on_card_action(val_raw, cid)
+            except Exception as exc:
+                logger.exception("处理飞书卡片按钮回调异常: %s", exc)
+                toast_type, toast_msg = "error", f"处理异常: {str(exc)[:30]}"
+            try:
+                from lark_oapi.event.callback.model.p2_card_action_trigger import (
+                    CallBackToast,
+                    P2CardActionTriggerResponse,
+                )
+
+                resp = P2CardActionTriggerResponse()
+                toast = CallBackToast()
+                toast.type = toast_type
+                toast.content = toast_msg
+                resp.toast = toast
+                return resp
+            except Exception:
+                return {"toast": {"type": toast_type, "content": toast_msg}}
+
         def _ws_runner() -> None:
             while True:
                 try:
-                    event_handler = (
-                        lark.EventDispatcherHandler.builder("", "")
-                        .register_p2_im_message_receive_v1(_handle_p2_message)
-                        .build()
+                    builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(
+                        _handle_p2_message
                     )
+                    if on_card_action is not None and hasattr(builder, "register_p2_card_action_trigger"):
+                        try:
+                            builder = builder.register_p2_card_action_trigger(_handle_card_action)
+                        except Exception as cb_exc:
+                            logger.warning("注册飞书卡片按钮回调失败（保留文本监听）: %s", cb_exc)
+                    event_handler = builder.build()
                     cli = lark.ws.Client(
                         self.app_id,
                         self.app_secret,
                         event_handler=event_handler,
                         log_level=lark.LogLevel.WARNING,
                     )
-                    logger.info("飞书 WebSocket 长连接已启动，正在实时监听你的下单与查询指令...")
+                    logger.info("飞书 WebSocket 长连接已启动，正在实时监听你的下单、按钮回调与查询指令...")
                     cli.start()
                 except Exception as exc:
                     logger.error("飞书 WebSocket 长连接中断，10 秒后重连: %s", exc)

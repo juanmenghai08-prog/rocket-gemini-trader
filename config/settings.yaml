@@ -1,5 +1,5 @@
 # ==============================================================================
-# Project Rocket-Meow v5.1 — 量化核心 + 低买高卖 + LLM 排雷 · 飞书 AI 双向记账 + 2分钟实时 ETF 盯盘
+# Project Rocket-Meow v5.2 — 量化核心 + 低买高卖 + LLM 排雷 · 飞书 AI 双向记账 + 2分钟实时 ETF 盯盘
 # (纯信号监控与辅助决策版，不自动下单；所有交易由你在券商 App 手动执行后通过飞书一键复命同步)
 # ==============================================================================
 
@@ -29,6 +29,8 @@ system:
     runtime_state_file: "data/runtime_state.json"
     intraday_tape_file: "data/intraday_tape.json"
     intraday_plan_file: "data/intraday_plan.json"
+    pending_orders_file: "data/pending_orders.json"
+    trade_calendar_file: "data/trade_calendar_cache.json"
     price_alerts_file: "data/price_alerts.json"
     feishu_state_file: "data/feishu_state.json"
     prompt_template_file: "config/prompt_template.md"
@@ -130,7 +132,7 @@ monitor:
   quiet_mode_after_unacked_days: 2   # 主人连续 >=2 个完整历史推送日未在飞书互动则发一条告知后进入防轰炸静音
 
 # ------------------------------------------------------------------------------
-# 量化核心参数 v5.1（横截面 OLS斜率×R² 动量排位 + RSRS 大盘状态机 + 风险簇暴露帽）
+# 量化核心参数 v5.2（横截面 OLS斜率×R² 动量排位 + RSRS 大盘状态机 + 风险簇暴露帽）
 # ------------------------------------------------------------------------------
 quant:
   momentum_window_days: 20               # 动量 OLS 回归窗口（交易日）
@@ -223,7 +225,7 @@ etf_pool:
     is_primary: true
     is_t0: true
     is_cross_border: true
-    keywords: ["纳斯达克", "纳指", "美股", "英伟达", "美联储", "苹果", "微软"]
+    keywords: ["纳斯达克", "纳指", "美股", "英伟达", "美联储", "苹果公司", "AAPL", "微软"]
 
   # === T+1 A 股 / 沪深港跨市场 ETF（21 只）===
   - symbol: "589160"
@@ -276,7 +278,7 @@ etf_pool:
     category: "消费电子"
     is_t0: false
     is_cross_border: false
-    keywords: ["消费电子", "苹果", "华为", "AI手机", "立讯精密", "果链"]
+    keywords: ["消费电子", "苹果链", "iPhone", "华为", "AI手机", "立讯精密", "果链"]
   - symbol: "563530"
     exchange: "sh"
     name: "卫星ETF易方达"
@@ -348,7 +350,7 @@ etf_pool:
     category: "银行防御"
     is_t0: false
     is_cross_border: false
-    keywords: ["银行", "降准", "降息", "LPR", "高股息", "红利"]
+    keywords: ["银行", "降准", "央行降息", "降准降息", "LPR", "高股息", "红利"]
   - symbol: "561300"
     exchange: "sh"
     name: "沪深300增强ETF"

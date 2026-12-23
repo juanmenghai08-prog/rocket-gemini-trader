@@ -110,9 +110,9 @@ class TestQuantEngine(unittest.TestCase):
         self.assertEqual(len(ranked), 2)
         self.assertEqual(quotes["589160"]["mom_rank"], 1)
         self.assertEqual(quotes["589160"]["share_flow_tag"], "主力吸筹")
-        # 513300 fair est = 1.5 + 0.2 = +1.7%, actual = -0.5% -> fair_gap = -2.2%
-        self.assertAlmostEqual(quotes["513300"]["fair_est_pct"], 1.7, places=1)
-        self.assertAlmostEqual(quotes["513300"]["fair_gap_pct"], -2.2, places=1)
+        # 513300 compound fair est = ((1.015 * 1.015) - 1) * 100 + 0.2 = +3.22%, actual = -0.5% -> fair_gap = -3.72%
+        self.assertAlmostEqual(quotes["513300"]["fair_est_pct"], 3.22, places=1)
+        self.assertAlmostEqual(quotes["513300"]["fair_gap_pct"], -3.72, places=1)
 
 
 class TestPortfolioTrailingStopFix(unittest.TestCase):

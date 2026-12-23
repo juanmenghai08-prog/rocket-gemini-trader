@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.market_fetcher import count_trading_days_between
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +50,7 @@ class PortfolioManager:
         self.min_commission: float = float(risk_cfg.get("min_commission", 0.10))
         self.max_daily_trades: int = int(risk_cfg.get("max_daily_trades", 5))
         self.weekly_trade_target: int = int(risk_cfg.get("weekly_trade_target", 5))
+        self.dip_add_min_dd: float = float(risk_cfg.get("dip_add_min_drawdown_pct", -3.5))
         mon_cfg = config.get("monitor", {})
         self.trailing_breakeven_pct: float = float(mon_cfg.get("trailing_breakeven_activate_pct", 5.0))
         self.trailing_activate_pct: float = float(mon_cfg.get("trailing_stop_activate_pct", 8.0))
@@ -115,7 +118,9 @@ class PortfolioManager:
     def _save_state(self, state: Optional[Dict[str, Any]] = None) -> None:
         target = state if state is not None else self.state
         target["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        tmp_path = self.portfolio_path.with_suffix(".json.tmp")
+        tmp_path = self.portfolio_path.with_name(
+            f"{self.portfolio_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(target, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, self.portfolio_path)
@@ -137,7 +142,9 @@ class PortfolioManager:
                 }
             )
             stack = stack[-5:]
-            tmp = self.undo_path.with_suffix(".json.tmp")
+            tmp = self.undo_path.with_name(
+                f"{self.undo_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(stack, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.undo_path)
@@ -159,7 +166,9 @@ class PortfolioManager:
                 raise ValueError("撤回快照无效，无法回滚")
             self.state = prev_state
             self._save_state(self.state)
-            tmp = self.undo_path.with_suffix(".json.tmp")
+            tmp = self.undo_path.with_name(
+                f"{self.undo_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(stack, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.undo_path)
@@ -300,7 +309,8 @@ class PortfolioManager:
             if existing:
                 old_qty = int(existing["total_qty"])
                 old_cost = float(existing["avg_cost"])
-                if price < old_cost * 0.985:
+                # 与风控补仓区间对齐：回撤达到 dip_add_min_drawdown_pct（默认 -3.5%）才计入低吸补仓次数
+                if price <= old_cost * (1.0 + self.dip_add_min_dd / 100.0):
                     existing["dip_add_count"] = int(existing.get("dip_add_count", 0)) + 1
                 new_qty = old_qty + quantity
                 new_avg = ((old_qty * old_cost) + total_cost) / new_qty
@@ -689,7 +699,11 @@ class PortfolioManager:
                     triggers.append(f"🎯 [达到参考目标位] {name}({sym}) 现价 {lp:.3f} >= 目标 {float(tp):.3f} (可继续移动止盈追踪, {t_note})")
         return triggers
 
-    def get_valuation(self, quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def get_valuation(
+        self,
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+        trade_dates: Optional[set[str]] = None,
+    ) -> Dict[str, Any]:
         quotes = quotes or {}
         with self._lock:
             cash = float(self.state.get("cash_available", 0.0))
@@ -710,12 +724,7 @@ class PortfolioManager:
                 pnl_pct = ((live_price - avg_cost) / avg_cost * 100.0) if avg_cost > 0 else 0.0
                 market_value += pos_val
                 buy_ts_str = str(pos.get("first_buy_date") or pos.get("last_buy_time") or "")[:10]
-                holding_days = 0
-                if buy_ts_str:
-                    try:
-                        holding_days = max(0, (datetime.now().date() - datetime.strptime(buy_ts_str, "%Y-%m-%d").date()).days)
-                    except ValueError:
-                        holding_days = 0
+                holding_days = count_trading_days_between(buy_ts_str, trade_dates=trade_dates)
                 position_details.append(
                     {
                         "symbol": sym,
@@ -913,24 +922,37 @@ class PortfolioManager:
         self,
         quotes: Dict[str, Dict[str, Any]],
         days: int = 7,
+        trade_dates: Optional[set[str]] = None,
     ) -> Dict[str, Any]:
-        """收盘复盘：对照当日/近 N 日 AI 推送过的买卖信号与当前收盘价，统计理论胜率与均收益。"""
+        """收盘复盘：同日同向去重、扣除双边佣金与滑点、区分当日即时与已成熟波段信号（满1交易日才计入成熟胜率）。"""
         from datetime import timedelta
 
         today = datetime.now().strftime("%Y-%m-%d")
         cutoff = (datetime.now() - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
+        friction_pct = round(max(0.04, self.commission_rate * 200.0 + 0.10), 3)
 
         today_signals: List[Dict[str, Any]] = []
-        recent_evals: List[Dict[str, Any]] = []
+        mature_signals: List[Dict[str, Any]] = []
+        all_evals: List[Dict[str, Any]] = []
         today_execs: List[Dict[str, Any]] = []
+        recent_realized: List[float] = []
+        seen_day_sym_side: set[Tuple[str, str, str]] = set()
 
         with self._lock:
             agent_rows = self._read_tail_jsonl(self.agent_journal_path, 500)
             human_rows = self._read_tail_jsonl(self.human_journal_path, 200)
 
         for r in human_rows:
-            if str(r.get("timestamp", "")).startswith(today) and r.get("event") in {"MANUAL_BUY", "MANUAL_SELL"}:
-                today_execs.append(r)
+            ts_h = str(r.get("timestamp", ""))
+            day_h = ts_h[:10]
+            if r.get("event") in {"MANUAL_BUY", "MANUAL_SELL"}:
+                if ts_h.startswith(today):
+                    today_execs.append(r)
+                if day_h >= cutoff and r.get("event") == "MANUAL_SELL" and "realized_pnl" in r:
+                    try:
+                        recent_realized.append(float(r["realized_pnl"]))
+                    except (TypeError, ValueError):
+                        pass
 
         for r in agent_rows:
             ts = str(r.get("timestamp", ""))
@@ -944,13 +966,22 @@ class PortfolioManager:
                 if act not in {"BUY", "ADD", "SELL", "REDUCE"}:
                     continue
                 sym = str(rec.get("symbol", "")).zfill(6)
+                side = "BUY" if act in {"BUY", "ADD"} else "SELL"
+                dedup_key = (day_str, sym, side)
+                if dedup_key in seen_day_sym_side:
+                    continue
+                seen_day_sym_side.add(dedup_key)
+
                 ref_p = float(rec.get("price", 0.0) or 0.0)
                 cur_p = float(quotes.get(sym, {}).get("price", 0.0) or 0.0)
                 if ref_p <= 0 or cur_p <= 0:
                     continue
-                # 买入类看收盘相对建议价涨幅；卖出类看收盘相对建议价是否成功躲跌（负涨=躲跌盈利）
+                age_td = count_trading_days_between(day_str, trade_dates=trade_dates)
+                if side == "SELL" and age_td > 3:
+                    continue
                 raw_ret = (cur_p - ref_p) / ref_p * 100.0
-                effective_ret = raw_ret if act in {"BUY", "ADD"} else -raw_ret
+                effective_ret = (raw_ret if side == "BUY" else -raw_ret) - friction_pct
+                is_mature = age_td >= 1
                 item = {
                     "time": ts[5:16],
                     "day": day_str,
@@ -960,9 +991,14 @@ class PortfolioManager:
                     "ref_price": round(ref_p, 3),
                     "close_price": round(cur_p, 3),
                     "effective_ret_pct": round(effective_ret, 2),
+                    "friction_pct": friction_pct,
+                    "age_trading_days": age_td,
+                    "mature": is_mature,
                     "win": effective_ret > 0,
                 }
-                recent_evals.append(item)
+                all_evals.append(item)
+                if is_mature:
+                    mature_signals.append(item)
                 if day_str == today:
                     today_signals.append(item)
 
@@ -978,12 +1014,24 @@ class PortfolioManager:
                 "avg_ret_pct": round(avg_r, 2),
             }
 
+        realized_wins = sum(1 for x in recent_realized if x > 0)
+        realized_summary = {
+            "count": len(recent_realized),
+            "wins": realized_wins,
+            "total_pnl": round(sum(recent_realized), 2),
+            "win_rate_pct": round(realized_wins / len(recent_realized) * 100.0, 1) if recent_realized else 0.0,
+        }
+
         return {
             "date": today,
             "days": days,
+            "friction_pct": friction_pct,
             "today_signals": today_signals,
+            "mature_signals": mature_signals,
             "today_stats": _agg(today_signals),
-            "rolling_stats": _agg(recent_evals),
+            "rolling_stats": _agg(mature_signals),
+            "all_rolling_stats": _agg(all_evals),
+            "realized_summary": realized_summary,
             "today_executions": today_execs,
         }
 

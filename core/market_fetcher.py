@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -62,6 +63,59 @@ def _match_keyword(keyword: str, raw_lower: str) -> bool:
     if kw.isascii():
         return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", text_l) is not None
     return kw in text_l
+
+
+def _news_matches_etf(sym: str, meta: Dict[str, Any], raw_lower: str) -> bool:
+    """结合正向关键词与负向排除词匹配新闻，降低「苹果期货/海外央行」等误匹配噪音。"""
+    name_l = str(meta.get("name", sym)).lower()
+    if sym in raw_lower or (name_l and name_l in raw_lower):
+        return True
+    category = str(meta.get("category", ""))
+    if category == "消费电子" and any(neg in raw_lower for neg in ("苹果期货", "苹果主力", "苹果现货", "红枣", "生猪")):
+        return False
+    if (
+        category == "银行防御"
+        and any(neg in raw_lower for neg in ("欧洲央行", "日本央行", "美联储降息", "英国央行", "澳联储"))
+        and not any(pos in raw_lower for pos in ("中国央行", "人民银行", "lpr", "降准", "五大行", "国有行"))
+    ):
+        return False
+    keywords = [str(k).lower() for k in meta.get("keywords", []) if k]
+    return any(_match_keyword(kw, raw_lower) for kw in keywords)
+
+
+def count_trading_days_between(
+    start_date_str: str,
+    end_date: Optional[datetime] = None,
+    trade_dates: Optional[set[str]] = None,
+) -> int:
+    """计算 (start_date, end_date] 之间的交易日数；优先使用缓存交易日历，否则跳过周末。"""
+    if not start_date_str:
+        return 0
+    try:
+        start_d = datetime.strptime(str(start_date_str)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return 0
+    end_d = (end_date or datetime.now()).date()
+    if end_d <= start_d:
+        return 0
+    use_cal = False
+    if trade_dates:
+        s_str = start_d.strftime("%Y-%m-%d")
+        e_str = end_d.strftime("%Y-%m-%d")
+        cal_min = min(trade_dates)
+        cal_max = max(trade_dates)
+        if cal_min <= s_str and e_str <= cal_max:
+            use_cal = True
+    count = 0
+    cur = start_d + timedelta(days=1)
+    while cur <= end_d:
+        if use_cal and trade_dates is not None:
+            if cur.strftime("%Y-%m-%d") in trade_dates:
+                count += 1
+        elif cur.weekday() < 5:
+            count += 1
+        cur += timedelta(days=1)
+    return count
 
 
 def _calc_ema(values: List[float], period: int) -> List[float]:
@@ -210,24 +264,29 @@ class MarketFetcher:
         self.seen_news_path: Path = base_dir / paths_cfg.get("seen_news_file", "data/seen_news.json")
         self.intraday_tape_path: Path = base_dir / paths_cfg.get("intraday_tape_file", "data/intraday_tape.json")
         self.share_history_path: Path = base_dir / paths_cfg.get("share_history_file", "data/etf_shares_history.json")
+        self.trade_cal_path: Path = base_dir / paths_cfg.get("trade_calendar_file", "data/trade_calendar_cache.json")
         self.hist_cache_path.parent.mkdir(parents=True, exist_ok=True)
         self.seen_news_path.parent.mkdir(parents=True, exist_ok=True)
         self.intraday_tape_path.parent.mkdir(parents=True, exist_ok=True)
         self.share_history_path.parent.mkdir(parents=True, exist_ok=True)
+        self.trade_cal_path.parent.mkdir(parents=True, exist_ok=True)
         self.quant = QuantEngine(config)
 
-        self._session = requests.Session()
-        self._session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
-            }
-        )
+        # 线程安全锁 + 每线程独立 requests.Session（杜绝多线程并发读写竞态）
+        self._lock = threading.RLock()
+        self._tls = threading.local()
+        self._default_headers: Dict[str, str] = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
 
-        # 交易日历内存缓存（按天）
+        # 交易日历内存缓存 + 本地持久化缓存（避免断网时误把节假日当交易日）
         self._trade_day_cache: Dict[str, bool] = {}
+        cal_obj = self._load_json(self.trade_cal_path, {})
+        self._trade_cal_dates: set[str] = set(cal_obj.get("dates") or []) if isinstance(cal_obj, dict) else set()
+        self._trade_cal_fetched_date: str = str(cal_obj.get("fetched_date") or "") if isinstance(cal_obj, dict) else ""
         # 跨境溢价率短期缓存（每 5 分钟刷新一次，避免高频请求东财）
         self._premium_cache: Dict[str, Optional[float]] = {}
         self._premium_cache_ts: float = 0.0
@@ -269,9 +328,18 @@ class MarketFetcher:
         except Exception:
             return default
 
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self._default_headers)
+            self._tls.session = sess
+        return sess
+
     @staticmethod
     def _save_json(path: Path, data: Any) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
@@ -289,12 +357,24 @@ class MarketFetcher:
     def is_trading_day(self, target_date: Optional[datetime] = None) -> bool:
         dt = target_date or datetime.now()
         date_str = dt.strftime("%Y-%m-%d")
-        if date_str in self._trade_day_cache:
-            return self._trade_day_cache[date_str]
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        with self._lock:
+            if date_str in self._trade_day_cache:
+                return self._trade_day_cache[date_str]
 
         if dt.weekday() >= 5:
-            self._trade_day_cache[date_str] = False
+            with self._lock:
+                self._trade_day_cache[date_str] = False
             return False
+
+        with self._lock:
+            cal_dates = set(self._trade_cal_dates)
+            fetched_today = self._trade_cal_fetched_date == today_str
+        if fetched_today and cal_dates and min(cal_dates) <= date_str <= max(cal_dates):
+            is_td = date_str in cal_dates
+            with self._lock:
+                self._trade_day_cache[date_str] = is_td
+            return is_td
 
         if ak is not None:
             try:
@@ -302,21 +382,43 @@ class MarketFetcher:
                 cal_df = cal_fn() if cal_fn is not None else None
                 if cal_df is not None and not cal_df.empty:
                     col = cal_df.columns[0]
-                    dates = {str(x)[:10] for x in cal_df[col].tolist()}
-                    is_td = date_str in dates
-                    self._trade_day_cache[date_str] = is_td
+                    dates = sorted({str(x)[:10] for x in cal_df[col].tolist() if str(x)[:10]})
+                    date_set = set(dates)
+                    is_td = date_str in date_set
+                    with self._lock:
+                        self._trade_cal_dates = date_set
+                        self._trade_cal_fetched_date = today_str
+                        self._trade_day_cache[date_str] = is_td
+                        cutoff_d = (datetime.now() - timedelta(days=1100)).strftime("%Y-%m-%d")
+                        kept = [d for d in dates if d >= cutoff_d]
+                        try:
+                            self._save_json(self.trade_cal_path, {"fetched_date": today_str, "dates": kept})
+                        except OSError:
+                            pass
                     return is_td
             except Exception as exc:
-                logger.warning("交易日历获取失败，回退周一至周五判断: %s", exc)
+                logger.warning("交易日历获取失败，优先回退本地日历缓存: %s", exc)
 
-        self._trade_day_cache[date_str] = True
+        if cal_dates and min(cal_dates) <= date_str <= max(cal_dates):
+            is_td = date_str in cal_dates
+            with self._lock:
+                self._trade_day_cache[date_str] = is_td
+            return is_td
+
+        with self._lock:
+            self._trade_day_cache[date_str] = True
         return True
+
+    def count_trading_days_between(self, start_date_str: str, end_date: Optional[datetime] = None) -> int:
+        with self._lock:
+            cal_dates = set(self._trade_cal_dates)
+        return count_trading_days_between(start_date_str, end_date=end_date, trade_dates=cal_dates or None)
 
     @staticmethod
     def is_market_open(now: Optional[datetime] = None) -> bool:
         dt = now or datetime.now()
         hm = dt.hour * 100 + dt.minute
-        return (928 <= hm <= 1132) or (1258 <= hm <= 1502)
+        return (930 <= hm <= 1131) or (1300 <= hm <= 1501)
 
     @staticmethod
     def elapsed_trading_minutes(now: Optional[datetime] = None) -> int:
@@ -344,7 +446,7 @@ class MarketFetcher:
         last_exc: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                resp = self._session.get(url, timeout=8)
+                resp = self._get_session().get(url, timeout=8)
                 resp.raise_for_status()
                 resp.encoding = "gbk"
                 parsed: Dict[str, Dict[str, Any]] = {}
@@ -414,7 +516,7 @@ class MarketFetcher:
     def _fetch_sina_batch(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
         """兜底源：新浪财经批量实时行情。"""
         url = f"https://hq.sinajs.cn/list={','.join(codes)}"
-        resp = self._session.get(url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=8)
+        resp = self._get_session().get(url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=8)
         resp.raise_for_status()
         resp.encoding = "gbk"
         parsed: Dict[str, Dict[str, Any]] = {}
@@ -475,7 +577,7 @@ class MarketFetcher:
     # ------------------------------------------------------------------
     def _fetch_single_history_tencent(self, full_code: str, limit: int = 80, keep_tail: int = 65) -> Optional[Dict[str, Any]]:
         url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={full_code},day,,,{limit},qfq"
-        resp = self._session.get(url, timeout=8)
+        resp = self._get_session().get(url, timeout=8)
         resp.raise_for_status()
         body = resp.json()
         node = body.get("data", {}).get(full_code, {})
@@ -599,9 +701,11 @@ class MarketFetcher:
     def refresh_history_cache(self, force: bool = False) -> int:
         """每日刷新一次 28 只自选 ETF（80日）+ 3 大宽基指数（300日 RSRS/均线）历史日线缓存与 ETF 份额快照。"""
         today_str = datetime.now().strftime("%Y-%m-%d")
-        if not force and self._hist_cache.get("date") == today_str:
-            existing = self._hist_cache.get("symbols", {})
-            existing_idx = self._hist_cache.get("indices", {})
+        with self._lock:
+            cache_date = self._hist_cache.get("date")
+            existing = dict(self._hist_cache.get("symbols", {}))
+            existing_idx = dict(self._hist_cache.get("indices", {}))
+        if not force and cache_date == today_str:
             has_v2 = sum(
                 1
                 for v in existing.values()
@@ -616,8 +720,8 @@ class MarketFetcher:
                 return len(existing)
 
         logger.info("开始并发刷新 %d 只自选 ETF 与 %d 个宽基指数历史日线缓存...", len(self.etf_pool), len(REGIME_INDICES))
-        symbols_data: Dict[str, Any] = dict(self._hist_cache.get("symbols", {}))
-        indices_data: Dict[str, Any] = dict(self._hist_cache.get("indices", {}))
+        symbols_data: Dict[str, Any] = dict(existing)
+        indices_data: Dict[str, Any] = dict(existing_idx)
         ok_count = 0
 
         def _fetch_etf_worker(item: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -659,23 +763,40 @@ class MarketFetcher:
                     indices_data[isym] = idata
                     idx_ok += 1
 
-        self._hist_cache = {"date": today_str, "symbols": symbols_data, "indices": indices_data}
-        self._save_json(self.hist_cache_path, self._hist_cache)
-        self._fetch_etf_share_flows(force=True)
-        logger.info(
-            "历史日线缓存刷新完成: ETF %d/%d 只成功 | 宽基指数 %d/%d 个成功",
-            ok_count,
-            len(self.etf_pool),
-            idx_ok,
-            len(REGIME_INDICES),
-        )
+        min_etf_ok = max(1, int(len(self.etf_pool) * 0.8))
+        refresh_complete = (ok_count >= min_etf_ok) and (idx_ok >= len(REGIME_INDICES))
+        with self._lock:
+            prev_date = str(self._hist_cache.get("date") or "")
+            new_date = today_str if refresh_complete else prev_date
+            self._hist_cache = {"date": new_date, "symbols": symbols_data, "indices": indices_data}
+            if ok_count > 0 or idx_ok > 0 or not self.hist_cache_path.exists():
+                self._save_json(self.hist_cache_path, self._hist_cache)
+        if refresh_complete:
+            self._fetch_etf_share_flows(force=True)
+            logger.info(
+                "历史日线缓存刷新完成: ETF %d/%d 只成功 | 宽基指数 %d/%d 个成功",
+                ok_count,
+                len(self.etf_pool),
+                idx_ok,
+                len(REGIME_INDICES),
+            )
+        else:
+            logger.warning(
+                "历史日线缓存未达标（ETF %d/%d, 指数 %d/%d），保留原缓存日期 '%s' 以便下轮自动重试！",
+                ok_count,
+                len(self.etf_pool),
+                idx_ok,
+                len(REGIME_INDICES),
+                prev_date,
+            )
         return ok_count
 
     def _fetch_etf_share_flows(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
         """单批轻量获取 28 只 ETF 最新基金份额与主力资金净流入（10 分钟缓存，按日持久化份额序列算 3/5 日份额变化）。"""
         now = time.time()
-        if not force and self._share_flow_cache and (now - self._share_flow_cache_ts) < 600:
-            return self._share_flow_cache
+        with self._lock:
+            if not force and self._share_flow_cache and (now - self._share_flow_cache_ts) < 600:
+                return dict(self._share_flow_cache)
 
         today_str = datetime.now().strftime("%Y-%m-%d")
         secids = []
@@ -691,52 +812,55 @@ class MarketFetcher:
                 "https://push2.eastmoney.com/api/qt/ulist.np/get"
                 f"?fltt=2&fields=f12,f38,f62,f184&secids={','.join(secids)}"
             )
-            resp = self._session.get(url, timeout=6)
+            resp = self._get_session().get(url, timeout=6)
             resp.raise_for_status()
             diff = resp.json().get("data", {}).get("diff") or []
-            for row in diff:
-                sym = str(row.get("f12", "")).zfill(6)
-                if sym not in self.etf_meta:
-                    continue
-                shares = _safe_float(row.get("f38"))
-                main_inflow = _safe_float(row.get("f62"))
-                main_inflow_pct = _safe_float(row.get("f184"))
+            with self._lock:
+                for row in diff:
+                    sym = str(row.get("f12", "")).zfill(6)
+                    if sym not in self.etf_meta:
+                        continue
+                    shares = _safe_float(row.get("f38"))
+                    main_inflow = _safe_float(row.get("f62"))
+                    main_inflow_pct = _safe_float(row.get("f184"))
 
-                chg_3d: Optional[float] = None
-                chg_5d: Optional[float] = None
-                if shares and shares > 0:
-                    sym_hist = self._share_history.setdefault(sym, {})
-                    if sym_hist.get(today_str) != round(shares, 2):
-                        sym_hist[today_str] = round(shares, 2)
-                        # 只保留最近 15 个交易日快照
-                        if len(sym_hist) > 15:
-                            for old_d in sorted(sym_hist.keys())[:-15]:
-                                sym_hist.pop(old_d, None)
-                        hist_dirty = True
-                    dates_sorted = sorted(sym_hist.keys())
-                    if len(dates_sorted) >= 2:
-                        base3 = sym_hist[dates_sorted[max(0, len(dates_sorted) - 4)]]
-                        base5 = sym_hist[dates_sorted[max(0, len(dates_sorted) - 6)]]
-                        if base3 and base3 > 0:
-                            chg_3d = round((shares - base3) / base3 * 100.0, 2)
-                        if base5 and base5 > 0:
-                            chg_5d = round((shares - base5) / base5 * 100.0, 2)
+                    chg_3d: Optional[float] = None
+                    chg_5d: Optional[float] = None
+                    if shares and shares > 0:
+                        sym_hist = self._share_history.setdefault(sym, {})
+                        if sym_hist.get(today_str) != round(shares, 2):
+                            sym_hist[today_str] = round(shares, 2)
+                            if len(sym_hist) > 15:
+                                for old_d in sorted(sym_hist.keys())[:-15]:
+                                    sym_hist.pop(old_d, None)
+                            hist_dirty = True
+                        dates_sorted = sorted(sym_hist.keys())
+                        # 严格要求满 4 个交易日才算 3 日变化、满 6 个交易日才算 5 日变化，杜绝首两日造假
+                        if len(dates_sorted) >= 4:
+                            base3 = sym_hist[dates_sorted[-4]]
+                            if base3 and base3 > 0:
+                                chg_3d = round((shares - base3) / base3 * 100.0, 2)
+                        if len(dates_sorted) >= 6:
+                            base5 = sym_hist[dates_sorted[-6]]
+                            if base5 and base5 > 0:
+                                chg_5d = round((shares - base5) / base5 * 100.0, 2)
 
-                result[sym] = {
-                    "shares": shares,
-                    "chg_3d_pct": chg_3d,
-                    "chg_5d_pct": chg_5d,
-                    "main_inflow_wan": round(main_inflow / 10000.0, 1) if main_inflow is not None else None,
-                    "main_inflow_pct": round(main_inflow_pct, 2) if main_inflow_pct is not None else None,
-                }
-            if hist_dirty:
-                self._save_json(self.share_history_path, self._share_history)
-            if result:
-                self._share_flow_cache = result
-                self._share_flow_cache_ts = now
+                    result[sym] = {
+                        "shares": shares,
+                        "chg_3d_pct": chg_3d,
+                        "chg_5d_pct": chg_5d,
+                        "main_inflow_wan": round(main_inflow / 10000.0, 1) if main_inflow is not None else None,
+                        "main_inflow_pct": round(main_inflow_pct, 2) if main_inflow_pct is not None else None,
+                    }
+                if hist_dirty:
+                    self._save_json(self.share_history_path, self._share_history)
+                if result:
+                    self._share_flow_cache = result
+                    self._share_flow_cache_ts = now
         except Exception as exc:
             logger.debug("ETF 份额与主力资金流获取失败（优雅降级）: %s", exc)
-        return self._share_flow_cache
+        with self._lock:
+            return dict(self._share_flow_cache)
 
     # ------------------------------------------------------------------
     # 跨境 T+0 ETF 实时 IOPV 溢价率（5 分钟缓存）
@@ -746,8 +870,9 @@ class MarketFetcher:
         if not cb_items:
             return {}
         now = time.time()
-        if self._premium_cache and (now - self._premium_cache_ts) < 300:
-            return self._premium_cache
+        with self._lock:
+            if self._premium_cache and (now - self._premium_cache_ts) < 300:
+                return dict(self._premium_cache)
 
         result: Dict[str, Optional[float]] = {str(x["symbol"]).zfill(6): None for x in cb_items}
 
@@ -762,7 +887,7 @@ class MarketFetcher:
                 "https://push2.eastmoney.com/api/qt/ulist.np/get"
                 f"?fltt=2&fields=f12,f2,f441&secids={','.join(secids)}"
             )
-            resp = self._session.get(url, timeout=6)
+            resp = self._get_session().get(url, timeout=6)
             resp.raise_for_status()
             diff = resp.json().get("data", {}).get("diff") or []
             for row in diff:
@@ -804,9 +929,51 @@ class MarketFetcher:
             except Exception as exc:
                 logger.debug("AKShare 溢价率兜底失败: %s", exc)
 
-        self._premium_cache = result
-        self._premium_cache_ts = now
+        with self._lock:
+            self._premium_cache = dict(result)
+            self._premium_cache_ts = now
         return result
+
+    def fetch_quick_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+        """轻量重拉指定标的的最新实时成交价与买一/卖一盘口（发军令前 1 秒防价格漂移）。"""
+        if not symbols:
+            return {}
+        codes: List[str] = []
+        code_to_sym: Dict[str, str] = {}
+        for s in symbols:
+            sym = str(s).zfill(6)
+            meta = self.etf_meta.get(sym)
+            fc = f"{self._exchange_prefix(sym, meta)}{sym}"
+            codes.append(fc)
+            code_to_sym[fc] = sym
+        raw: Dict[str, Dict[str, Any]] = {}
+        try:
+            raw = self._fetch_tencent_batch(codes)
+        except Exception:
+            try:
+                raw = self._fetch_sina_batch(codes)
+            except Exception as exc:
+                logger.debug("轻量价格校准失败: %s", exc)
+                return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for fc, q in raw.items():
+            sym = code_to_sym.get(fc)
+            if sym and q.get("price"):
+                out[sym] = {
+                    "symbol": sym,
+                    "price": q["price"],
+                    "pct_chg": q["pct_chg"],
+                    "bid1": q.get("bid1"),
+                    "ask1": q.get("ask1"),
+                    "high": q.get("high"),
+                    "low": q.get("low"),
+                    "volume_lots": q.get("volume_lots"),
+                    "amount_wan": q.get("amount_wan"),
+                    "vwap": q.get("vwap"),
+                    "vwap_dev_pct": q.get("vwap_dev_pct"),
+                    "order_book_ratio_pct": q.get("order_book_ratio_pct"),
+                }
+        return out
 
     # ------------------------------------------------------------------
     # 主实时快照入口（每 2 分钟调用一次）
@@ -819,7 +986,9 @@ class MarketFetcher:
         """高频轻量拉取：4 大指数 + 28 只自选 ETF 实时行情 + 动态技术指标。"""
         prev_prices = prev_prices or {}
         self.refresh_history_cache(force=False)
-        hist_symbols: Dict[str, Any] = self._hist_cache.get("symbols", {})
+        with self._lock:
+            hist_symbols: Dict[str, Any] = dict(self._hist_cache.get("symbols", {}))
+            index_hist_snap: Dict[str, Any] = dict(self._hist_cache.get("indices", {}))
 
         all_codes = [idx[0] for idx in MAJOR_INDICES] + [
             f"{self._exchange_prefix(str(x['symbol']).zfill(6), x)}{str(x['symbol']).zfill(6)}"
@@ -871,10 +1040,11 @@ class MarketFetcher:
         etf_quotes: Dict[str, Dict[str, Any]] = {}
         tape_dirty = False
         today_str = datetime.now().strftime("%Y-%m-%d")
-        if self._intraday_date != today_str:
-            self._intraday_date = today_str
-            self._intraday_tape = {}
-            tape_dirty = True
+        with self._lock:
+            if self._intraday_date != today_str:
+                self._intraday_date = today_str
+                self._intraday_tape = {}
+                tape_dirty = True
         for item in self.etf_pool:
             sym = str(item["symbol"]).zfill(6)
             ex = self._exchange_prefix(sym, item)
@@ -972,27 +1142,28 @@ class MarketFetcher:
                 missing_sources.append(f"{sym}({name}): 跨境IOPV溢价率 MISSING (禁止买入)")
 
             # 记录盘中分时轨迹采样（每 ~2 分钟记点保留最近 24 个点，用于精确算 10 分钟趋势加速）
-            tape_list = self._intraday_tape.setdefault(sym, [])
             now_ts = time.time()
-            # 计算过去 8~16 分钟区间内的趋势动量 surge_10m_pct
-            surge_10m = 0.0
-            for pt in reversed(tape_list):
-                dt_s = now_ts - float(pt.get("ts", 0.0))
-                if 480 <= dt_s <= 1200 and float(pt.get("price", 0.0)) > 0:
-                    surge_10m = round((price - float(pt["price"])) / float(pt["price"]) * 100.0, 2)
-                    break
-            if not tape_list or (now_ts - float(tape_list[-1]["ts"])) >= 110:
-                tape_list.append(
-                    {
-                        "ts": now_ts,
-                        "time": datetime.now().strftime("%H:%M"),
-                        "price": price,
-                        "pct": q["pct_chg"],
-                    }
-                )
-                if len(tape_list) > 24:
-                    del tape_list[:-24]
-                tape_dirty = True
+            with self._lock:
+                tape_list = self._intraday_tape.setdefault(sym, [])
+                surge_10m = 0.0
+                for pt in reversed(tape_list):
+                    dt_s = now_ts - float(pt.get("ts", 0.0))
+                    if 480 <= dt_s <= 1200 and float(pt.get("price", 0.0)) > 0:
+                        surge_10m = round((price - float(pt["price"])) / float(pt["price"]) * 100.0, 2)
+                        break
+                if not tape_list or (now_ts - float(tape_list[-1]["ts"])) >= 110:
+                    tape_list.append(
+                        {
+                            "ts": now_ts,
+                            "time": datetime.now().strftime("%H:%M"),
+                            "price": price,
+                            "pct": q["pct_chg"],
+                        }
+                    )
+                    if len(tape_list) > 24:
+                        del tape_list[:-24]
+                    tape_dirty = True
+                tape_copy = list(tape_list)
 
             etf_quotes[sym] = {
                 "symbol": sym,
@@ -1040,21 +1211,22 @@ class MarketFetcher:
                 "vwap": q.get("vwap"),
                 "vwap_dev_pct": q.get("vwap_dev_pct"),
                 "recent_bars": (h.get("recent_bars") or []) if h else [],
-                "intraday_tape": list(tape_list),
+                "intraday_tape": tape_copy,
             }
 
         if tape_dirty:
             try:
-                self._save_json(self.intraday_tape_path, {"date": self._intraday_date, "tape": self._intraday_tape})
+                with self._lock:
+                    self._save_json(self.intraday_tape_path, {"date": self._intraday_date, "tape": self._intraday_tape})
             except OSError as exc:
                 logger.debug("保存盘中分时轨迹失败: %s", exc)
 
         # 4. 量化内核合成：程序化大盘状态机 + 28只ETF横截面动量排位 + 份额资金流 + 跨境公允估值偏差
-        index_hist = self._hist_cache.get("indices", {})
         market_regime = self.quant.evaluate_market_regime(
-            index_hist=index_hist,
+            index_hist=index_hist_snap,
             live_indices=indices,
             market_breadth=market_breadth,
+            elapsed_minutes=elapsed_min,
         )
         momentum_ranking = self.quant.enrich_quotes_with_quant(
             quotes=etf_quotes,
@@ -1088,16 +1260,18 @@ class MarketFetcher:
     # ------------------------------------------------------------------
     def _prune_seen_news(self) -> None:
         cutoff = time.time() - self.seen_news_ttl_days * 86400
-        self._seen_news = {k: v for k, v in self._seen_news.items() if float(v) >= cutoff}
+        with self._lock:
+            self._seen_news = {k: v for k, v in self._seen_news.items() if float(v) >= cutoff}
 
     def mark_news_seen(self, fingerprints: List[str]) -> None:
         if not fingerprints:
             return
         now = time.time()
-        for fp in fingerprints:
-            self._seen_news[fp] = now
-        self._prune_seen_news()
-        self._save_json(self.seen_news_path, self._seen_news)
+        with self._lock:
+            for fp in fingerprints:
+                self._seen_news[fp] = now
+            self._prune_seen_news()
+            self._save_json(self.seen_news_path, self._seen_news)
 
     @staticmethod
     def _parse_news_date(raw_time: str, fallback_date: str = "") -> tuple[str, Optional[float]]:
@@ -1127,8 +1301,9 @@ class MarketFetcher:
     def _fetch_cls_telegraph(self, limit: int = 80) -> List[Dict[str, Any]]:
         """并发拉取 7x24 实时快讯（财联社 + 东财全球 + 新浪三源并发 + 60 秒内存缓存，提速 3 倍）。"""
         now = time.time()
-        if self._telegraph_cache and (now - self._telegraph_cache_ts) < 60 and self._telegraph_cache_limit >= limit:
-            return list(self._telegraph_cache[:limit])
+        with self._lock:
+            if self._telegraph_cache and (now - self._telegraph_cache_ts) < 60 and self._telegraph_cache_limit >= limit:
+                return list(self._telegraph_cache[:limit])
 
         cls_quota = max(20, int(limit * 0.45))
         em_quota = max(25, int(limit * 0.40))
@@ -1244,9 +1419,10 @@ class MarketFetcher:
                         merged.append(b[i])
         merged.sort(key=lambda x: float(x.get("pub_ts") or 0.0), reverse=True)
         if merged:
-            self._telegraph_cache = list(merged)
-            self._telegraph_cache_ts = now
-            self._telegraph_cache_limit = max(limit, len(merged))
+            with self._lock:
+                self._telegraph_cache = list(merged)
+                self._telegraph_cache_ts = now
+                self._telegraph_cache_limit = max(limit, len(merged))
         return merged[:limit]
 
     def _fetch_symbol_news_em(self, symbol: str, limit: int = 5, today_only: bool = True) -> List[Dict[str, Any]]:
@@ -1301,13 +1477,15 @@ class MarketFetcher:
             name = str(meta.get("name", sym))
             matched: List[str] = []
 
-            # 1. 从财联社实时电报中按行业关键词匹配新发生新闻
+            # 1. 从财联社实时电报中按行业关键词（含负向排除词）匹配新发生新闻
             for item in telegraphs:
                 fp = _news_fingerprint(item["title"])
-                if fp in self._seen_news:
+                with self._lock:
+                    seen = fp in self._seen_news
+                if seen:
                     continue
                 raw_lower = item["raw"].lower()
-                if sym in raw_lower or name.lower() in raw_lower or any(_match_keyword(kw, raw_lower) for kw in keywords):
+                if _news_matches_etf(sym, meta, raw_lower):
                     tag = f"[{item['time']}|{item['source']}] {item['title']}"
                     matched.append(tag)
                     if fp not in used_fps_this_round:
@@ -1321,7 +1499,9 @@ class MarketFetcher:
                 em_items = self._fetch_symbol_news_em(sym, limit=6)
                 for item in em_items:
                     fp = _news_fingerprint(item["title"])
-                    if fp in self._seen_news or fp in used_fps_this_round:
+                    with self._lock:
+                        seen_em = fp in self._seen_news
+                    if seen_em or fp in used_fps_this_round:
                         continue
                     matched.append(f"[{item['time']}|{item['source']}] {item['title']}")
                     pending_fps.append(fp)
@@ -1335,7 +1515,9 @@ class MarketFetcher:
         macro_fresh: List[str] = []
         for item in telegraphs:
             fp = _news_fingerprint(item["title"])
-            if fp in self._seen_news or fp in used_fps_this_round:
+            with self._lock:
+                seen_m = fp in self._seen_news
+            if seen_m or fp in used_fps_this_round:
                 continue
             macro_fresh.append(f"[{item['time']}|{item['source']}] {item['title']}")
             pending_fps.append(fp)
@@ -1353,14 +1535,15 @@ class MarketFetcher:
     def _fetch_market_breadth(self) -> Dict[str, Any]:
         """轻量获取 A 股全市场上涨/下跌/平盘家数（120 秒缓存，用于一眼识别“拉权重砸小盘”假红盘）。"""
         now = time.time()
-        if self._breadth_cache and (now - self._breadth_cache_ts) < 120:
-            return self._breadth_cache
+        with self._lock:
+            if self._breadth_cache and (now - self._breadth_cache_ts) < 120:
+                return dict(self._breadth_cache)
         try:
             url = (
                 "https://push2.eastmoney.com/api/qt/ulist.np/get"
                 "?fltt=2&fields=f12,f104,f105,f106&secids=1.000001,0.399001"
             )
-            resp = self._session.get(url, timeout=5)
+            resp = self._get_session().get(url, timeout=5)
             resp.raise_for_status()
             diff = resp.json().get("data", {}).get("diff") or []
             up = sum(int(_safe_float(r.get("f104"), 0.0) or 0) for r in diff)
@@ -1368,12 +1551,14 @@ class MarketFetcher:
             flat = sum(int(_safe_float(r.get("f106"), 0.0) or 0) for r in diff)
             if up + down > 0:
                 res = {"up": up, "down": down, "flat": flat, "up_ratio_pct": round(up / (up + down) * 100.0, 1)}
-                self._breadth_cache = res
-                self._breadth_cache_ts = now
+                with self._lock:
+                    self._breadth_cache = res
+                    self._breadth_cache_ts = now
                 return res
         except Exception as exc:
             logger.debug("全市场涨跌家数获取失败: %s", exc)
-        return self._breadth_cache or {}
+        with self._lock:
+            return dict(self._breadth_cache) if self._breadth_cache else {}
 
     def fetch_intraday_minute_backfill(self, symbol: str) -> List[Dict[str, Any]]:
         """当程序盘中才启动导致本地分时轨迹不足时，秒拉腾讯当日 1 分钟分时抽样补全。"""
@@ -1382,7 +1567,7 @@ class MarketFetcher:
         full_code = f"{ex}{sym}"
         try:
             url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={full_code}"
-            resp = self._session.get(url, timeout=6)
+            resp = self._get_session().get(url, timeout=6)
             resp.raise_for_status()
             body = resp.json()
             node = body.get("data", {}).get(full_code, {})
@@ -1415,11 +1600,12 @@ class MarketFetcher:
     def fetch_overnight_global_markets(self, intraday_live: bool = False) -> Dict[str, Any]:
         """拉取全球核心资产实时/隔夜涨跌幅：纳指、标普、恒指、恒生科技、纳指期货、COMEX黄金、WTI原油、离岸人民币。"""
         now = time.time()
-        if intraday_live and self._global_cache and (now - self._global_cache_ts) < 60:
-            return self._global_cache
+        with self._lock:
+            if intraday_live and self._global_cache and (now - self._global_cache_ts) < 60:
+                return dict(self._global_cache)
 
         items: List[Dict[str, Any]] = []
-        # 1. 腾讯美股与港股核心指数（单次请求同时拉全美股三大现货 + 恒指/恒生科技，0 额外延迟）
+        # 1. 腾讯美股与港股核心指数（单次请求同时拉全美股三大现货 + 恒指/恒生科技/恒生医疗，0 额外延迟）
         try:
             tc_codes = [
                 ("usIXIC", "纳斯达克"),
@@ -1427,9 +1613,10 @@ class MarketFetcher:
                 ("usDJI", "道琼斯"),
                 ("hkHSI", "恒生指数"),
                 ("hkHSTECH", "恒生科技"),
+                ("hkHSHCI", "恒生医疗"),
             ]
             url = f"https://qt.gtimg.cn/q={','.join(c[0] for c in tc_codes)}"
-            resp = self._session.get(url, timeout=6)
+            resp = self._get_session().get(url, timeout=6)
             resp.raise_for_status()
             resp.encoding = "gbk"
             label_map = dict(tc_codes)
@@ -1453,7 +1640,7 @@ class MarketFetcher:
         # 2. 新浪国际黄金、WTI 原油、纳指期货、离岸人民币实时联动
         try:
             sina_url = "https://hq.sinajs.cn/list=hf_NQ,hf_GC,hf_CL,fx_susdcnh"
-            resp = self._session.get(sina_url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=6)
+            resp = self._get_session().get(sina_url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=6)
             resp.raise_for_status()
             resp.encoding = "gbk"
             comm_labels = {"hf_NQ": "纳指期货", "hf_GC": "COMEX黄金", "hf_CL": "WTI原油"}
@@ -1488,8 +1675,9 @@ class MarketFetcher:
             md = "- " + " | ".join(fmt_parts)
         res = {"items": items, "markdown": md}
         if intraday_live and items:
-            self._global_cache = res
-            self._global_cache_ts = now
+            with self._lock:
+                self._global_cache = res
+                self._global_cache_ts = now
         return res
 
     def get_market_session_status(self) -> str:
@@ -1558,10 +1746,12 @@ class MarketFetcher:
             matched: List[str] = []
             for t in telegraphs:
                 fp = _news_fingerprint(t["title"])
-                if fp in self._seen_news:
+                with self._lock:
+                    seen_ov = fp in self._seen_news
+                if seen_ov:
                     continue
                 raw_lower = t["raw"].lower()
-                if sym in raw_lower or name.lower() in raw_lower or any(_match_keyword(kw, raw_lower) for kw in keywords):
+                if _news_matches_etf(sym, item, raw_lower):
                     matched.append(f"[{t['time']}|{t['source']}] {t['title']}")
                     if fp not in used_fps:
                         pending_fps.append(fp)

@@ -27,7 +27,7 @@ DEFAULT_MEMORY_SECTIONS: Dict[str, List[str]] = {
         "默认小资金配置（免五 ETF 万一佣金、最低 0.10 元、免印花税，可在 .env 自定义本金与佣金），单笔最高 ≤ 50% 总资产，保留 ≥ 10 元现金缓冲，严禁给亏损持仓摊平补仓。",
         "低频波段风格：参考节奏约每周 5 次买卖（不设硬上限，特殊情况除外），一只 ETF 买入后可稳稳持有 5~6 天不折腾。",
         "决策权重：第一权重看大盘走向 + 近 7 日 K 线位置/量价/盘口 + 跨境溢价率 + 开仓逻辑；第二权重看盘中增量新闻（清醒认知新闻滞后，绝不追滞后利好，重点防利空与识破利好兑现）。",
-        "严格区分 7 只 T+0 跨境 ETF 与 21 只 T+1 ETF（含 517380 创新药、159321 黄金股均为 T+1）；09:30~09:45 为开盘冷静观察窗；盈利达 +6% 自动激活移动保本线。",
+        "严格区分 7 只 T+0 跨境 ETF 与 21 只 T+1 ETF（含 517380 创新药、159321 黄金股均为 T+1）；09:30~09:45 为开盘冷静观察窗；浮盈达 +5% 自动激活阶梯保本线，达 +8% 启动 ATR 吊灯动态锁利。",
     ],
     "market_regime": [
         "初始建档：暂无历史盘后归档，等待首个交易日 15:05 收盘后由大模型自动提炼近期市场主线与情绪周期。",
@@ -122,7 +122,7 @@ class MemoryManager:
 
     def _atomic_write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, path)
 
